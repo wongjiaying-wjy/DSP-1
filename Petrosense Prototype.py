@@ -106,7 +106,59 @@ def build_bm25(texts):
 counts, lengths, idf = build_bm25(tuple(chunks["text"]))
 
 
-def search(query, top_k=5, k1=1.5, b=0.75):
+EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+RRF_K = 60
+
+
+@st.cache_resource(show_spinner="Loading the semantic search model (first run only)...")
+def load_embedder():
+    try:
+        from sentence_transformers import SentenceTransformer
+        return SentenceTransformer(EMBED_MODEL, device="cpu")
+    except Exception:
+        return None
+
+
+@st.cache_resource(show_spinner="Indexing the maintenance manuals (first run only)...")
+def embed_chunks(texts):
+    model = load_embedder()
+    if model is None:
+        return None
+    return model.encode(list(texts), batch_size=64, normalize_embeddings=True, show_progress_bar=False)
+
+
+def embed(texts):
+    return load_embedder().encode(list(texts), normalize_embeddings=True, show_progress_bar=False)
+
+
+chunk_vectors = embed_chunks(tuple(chunks["text"]))
+
+
+@st.cache_resource(show_spinner="Building the FAISS vector index (first run only)...")
+def build_vector_index(vectors):
+    try:
+        import faiss
+        index = faiss.IndexFlatIP(vectors.shape[1])   # inner product = cosine on normalised vectors
+        index.add(np.ascontiguousarray(vectors, dtype="float32"))
+        return index
+    except Exception:
+        return None
+
+
+vector_index = build_vector_index(chunk_vectors) if chunk_vectors is not None else None
+
+
+def dense_scores(query):
+    q = np.ascontiguousarray(embed([query]), dtype="float32")
+    if vector_index is not None:
+        sims, ids = vector_index.search(q, vector_index.ntotal)
+        scores = np.empty(len(chunks))
+        scores[ids[0]] = sims[0]
+        return scores
+    return chunk_vectors @ q[0]
+
+
+def bm25_scores(query, k1=1.5, b=0.75):
     scores = np.zeros(len(counts))
     for word in set(tokenize(query)):
         if word not in idf:
@@ -115,8 +167,27 @@ def search(query, top_k=5, k1=1.5, b=0.75):
             tf = c.get(word, 0)
             if tf:
                 scores[i] += idf[word] * tf * (k1 + 1) / (tf + k1 * (1 - b + b * lengths[i] / lengths.mean()))
-    top = np.argsort(-scores)[:top_k]
-    return chunks.iloc[top].assign(score=scores[top])
+    return scores
+
+
+def search(query, top_k=5, equipment_types=None):
+    allowed = (chunks["equipment_type"].isin(equipment_types).to_numpy()
+               if equipment_types else np.ones(len(chunks), dtype=bool))
+    keyword = np.where(allowed, bm25_scores(query), -np.inf)
+    if chunk_vectors is None:
+        top = np.argsort(-keyword)[:top_k]
+        return chunks.iloc[top].assign(score=keyword[top], method="BM25")
+
+    # Hybrid retrieval: rank by BM25 and by meaning (cosine similarity), then fuse with RRF
+    semantic = np.where(allowed, dense_scores(query), -np.inf)
+    fused = np.zeros(len(chunks))
+    for scores in (keyword, semantic):
+        order = np.argsort(-scores)[:50]
+        fused[order] += 1 / (RRF_K + np.arange(1, len(order) + 1))
+    fused[~allowed] = 0
+    top = np.argsort(-fused)[:top_k]
+    return chunks.iloc[top].assign(score=fused[top], similarity=semantic[top], method="Hybrid",
+                                   index="FAISS" if vector_index is not None else "NumPy")
 
 # -----------------------------
 # 4. Sidebar Navigation
@@ -207,24 +278,79 @@ def describe_finding(found, coverage):
     return severity, text
 
 
-def summarise_passages(question, passages, extra_terms, max_sentences=4):
-    terms = set(tokenize(question)) | set(extra_terms)
-    picked = []
+STOPWORDS = set("""a an the and or of to in on for with is are was were be do does you your i it this that
+what how when why which who if at by from as during can should would could my our their its
+there then than so not no any all also into out up down about over""".split())
+PUMP_WORDS = {"pump", "pumps", "impeller", "seal", "seals", "cavitation", "suction", "packing", "flow"}
+COMPRESSOR_WORDS = {"compressor", "compressors", "air", "compressed", "receiver", "dryer"}
+GENERIC_WORDS = {"pump", "pumps", "pumping", "flow", "system", "systems", "compressor", "compressors",
+                 "air", "compressed", "energy", "equipment", "motor", "motors", "check", "does", "runs"}
+ALERT_WORDS = {"flagged", "alert", "alarm", "anomaly", "why"}
+
+
+def content_words(text):
+    return {w for w in tokenize(text) if w not in STOPWORDS and len(w) > 2}
+
+
+def question_equipment(question, default_type):
+    words = set(tokenize(question))
+    pump, comp = len(words & PUMP_WORDS), len(words & COMPRESSOR_WORDS)
+    if pump > comp:
+        return "pump"
+    if comp > pump:
+        return "compressor"
+    return default_type
+
+
+def split_question(question):
+    parts = re.split(r"\?|;|\u2014|--| and what | and how | and why ", question)
+    parts = [p.strip(" ,.-") for p in parts if len(content_words(p)) >= 3]
+    return parts or [question]
+
+
+MIN_SIMILARITY = 0.35
+
+
+def answer_part(part, etype, extra_terms, used, per_part=2):
+    if not set(tokenize(part)) & ALERT_WORDS:
+        extra_terms = []
+    query = " ".join([part] + list(extra_terms))
+    passages = search(query, top_k=8, equipment_types=[etype, "motor"])
+    candidates = []
     for r in passages.itertuples():
         for sentence in re.split(r"(?<=[.!?])\s+", str(r.text)):
-            words = set(tokenize(sentence))
-            score = len(words & terms)
-            if score >= 2 and 40 < len(sentence) < 400:
-                picked.append((score, sentence.strip(), f"{r.title}, p.{r.page}"))
-    picked.sort(key=lambda x: -x[0])
-    seen, answer = set(), []
-    for _, sentence, source in picked:
-        if sentence not in seen:
-            seen.add(sentence)
-            answer.append(f"- {sentence} [{source}]")
-        if len(answer) == max_sentences:
+            sentence = " ".join(sentence.split())
+            if sentence.endswith("?") or not 40 < len(sentence) < 350 or len(content_words(sentence)) < 5:
+                continue
+            candidates.append((sentence, f"{r.title}, p.{r.page}"))
+    if not candidates:
+        return []
+
+    if chunk_vectors is not None:
+        # Rank sentences by meaning: cosine similarity between the question and each sentence
+        sims = embed([s for s, _ in candidates]) @ embed([query])[0]
+        key_terms = (content_words(part) | set(extra_terms)) - GENERIC_WORDS
+        ranked = sorted(zip(sims, candidates), key=lambda x: -x[0])
+        ranked = [(score, c) for score, c in ranked
+                  if score >= MIN_SIMILARITY and content_words(c[0]) & key_terms]
+    else:
+        terms = (content_words(part) | set(extra_terms)) - GENERIC_WORDS
+        ranked = []
+        for c in candidates:
+            overlap = (content_words(c[0]) - GENERIC_WORDS) & terms
+            if len(overlap) >= 2:
+                ranked.append((sum(idf.get(w, 0) for w in overlap), c))
+        ranked.sort(key=lambda x: -x[0])
+
+    chosen = []
+    for _, (sentence, source) in ranked:
+        key = sentence.lower()
+        if not any(key in u.lower() or u.lower() in key for u in used):
+            used.add(sentence)
+            chosen.append((sentence, source))
+        if len(chosen) == per_part:
             break
-    return answer
+    return chosen
 
 
 # -----------------------------
@@ -375,13 +501,25 @@ elif page == "Image Evidence":
 # 9. Document Search Page
 # -----------------------------
 elif page == "Document Search":
-    query = st.text_input("Search maintenance documents", "What causes pump cavitation?")
-    st.info("**What this shows:** the five manual passages that best match your words (BM25 keyword "
-            "search). A higher score means a closer match. Click a result to read the passage and its page.")
+    c1, c2 = st.columns([3, 1])
+    query = c1.text_input("Search maintenance documents", "What causes pump cavitation?")
+    scope = c2.selectbox("Manuals", ["All", "Pump", "Compressor"])
+    types = {"All": None, "Pump": ["pump", "motor"], "Compressor": ["compressor", "motor"]}[scope]
     if query:
-        for _, row in search(query).iterrows():
-            with st.expander(f"{row['title']}, p.{row['page']}  (score {row['score']:.2f})"):
+        results_found = search(query, equipment_types=types)
+        method = results_found["method"].iloc[0]
+        for rank, (_, row) in enumerate(results_found.iterrows(), start=1):
+            with st.expander(f"{rank}. {row['title']}, p.{row['page']}", expanded=rank == 1):
                 st.write(row["text"])
+        if method == "Hybrid":
+            st.info("**What this shows:** the five manual passages that best answer your question. "
+                    "Results combine keyword search (BM25), which finds exact terms, with semantic search, "
+                    "which finds passages with the same meaning in different words (stored in a "
+                    f"{results_found['index'].iloc[0]} vector index). The two rankings are merged with "
+                    "Reciprocal Rank Fusion. Result 1 is the closest match.")
+        else:
+            st.info("**What this shows:** the five manual passages that best match your words (BM25 keyword "
+                    "search). Semantic search is not available, so passages must share words with the question.")
 
 # -----------------------------
 # 10. Maintenance Chatbot Page
@@ -400,25 +538,37 @@ elif page == "Maintenance Chatbot":
             a = latest.iloc[0]
             deviating = [s for s in SENSORS if abs(a[f"z_{s}"]) > Z_LIMIT]
             details = ", ".join(f"{s} z = {a[f'z_{s}']:.1f}" for s in deviating) or "none above 3"
+            for s in deviating:
+                cause = LIKELY_CAUSE.get((s, "above" if a[f"z_{s}"] > 0 else "below"), "")
+                deviating = deviating + [w for w in content_words(cause) if w not in deviating]
             st.write(f"**Sensor evidence:** strongest alert at {a['timestamp']}, anomaly score "
                      f"{a['anomaly_score']:.3f}. Deviating sensors: {details}.")
 
-        etype = machine["equipment_type"].iloc[0]
-        query = " ".join([question, etype] + deviating)
-        passages = search(query)
-        answer = summarise_passages(query, passages, [etype] + deviating)
+        selected_type = machine["equipment_type"].iloc[0]
+        etype = question_equipment(question, selected_type)
+        if etype != selected_type:
+            st.caption(f"Your question is about a {etype}, so the {etype} manuals were searched. "
+                       f"The sensor evidence above is for the selected {selected_type}.")
+            deviating = []
 
+        used, sources = set(), []
         st.write("**Relevant guidance from the manuals:**")
-        if answer:
-            st.markdown("\n".join(answer))
-        else:
-            st.write("No passage matched the question closely. Try more specific terms, "
-                     "for example 'pump bearing vibration'.")
-        st.write("**Sources:**")
-        for r in passages.itertuples():
-            st.write(f"- {r.title}, p.{r.page}")
+        for part in split_question(question):
+            found = answer_part(part, etype, deviating, used)
+            st.markdown(f"*{part}?*")
+            if found:
+                st.markdown("\n".join(f"- {sentence} [{source}]" for sentence, source in found))
+                for _, src in found:
+                    if src not in sources:
+                        sources.append(src)
+            else:
+                st.markdown(f"- The {etype} manuals do not cover this directly. Check the "
+                            "manufacturer's troubleshooting guide or ask a senior technician.")
+        if sources:
+            st.write("**Sources:**")
+            for src in sources:
+                st.write(f"- {src}")
         st.info("**What this shows:** the sensor evidence explains what happened to the machine, and "
-                "the guidance lists manual sentences that match the question and the deviating sensors, "
-                "each with its source page so it can be checked.")
+                "the guidance answers each part of the question with matching sentences from the manuals "
+                "for that equipment type, each with its source page so it can be checked.")
         st.caption("Final maintenance decisions remain with qualified personnel.")
-
