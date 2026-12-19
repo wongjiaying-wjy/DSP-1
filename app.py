@@ -16,8 +16,6 @@ DATASET = Path(__file__).parent / "dataset"
 
 SENSORS = ["vibration", "temperature", "pressure", "current"]
 UNITS = {"vibration": "mm/s", "temperature": "°C", "pressure": "bar", "current": "A"}
-IMAGE_FOLDER = next((p for p in [DATASET / "images", Path(__file__).parent / "images"] if p.exists()),
-                    DATASET / "images")
 ROOT = Path(__file__).parent
 YOLO_MODEL = next((p for p in [ROOT / "models" / "best.pt", ROOT / "best.pt"] if p.exists()),
                   ROOT / "models" / "best.pt")
@@ -306,19 +304,12 @@ elif page == "Alert Explanation":
 # 8. Image Evidence Page
 # -----------------------------
 elif page == "Image Evidence":
-    st.write("Upload a photo of the equipment, or pick a sample image. "
+    st.write("Upload a photo of the equipment. "
              "YOLOv8 detects visible corrosion and deformation and estimates how much of the surface is affected.")
-    samples = (sorted(IMAGE_FOLDER.glob("*.jp*g")) + sorted(IMAGE_FOLDER.glob("*.png"))
-               if IMAGE_FOLDER.exists() else [])
     uploaded = st.file_uploader("Equipment photo", type=["jpg", "jpeg", "png"])
-    choice = st.selectbox("Or pick a sample image", ["(none)"] + [p.name for p in samples])
     conf = st.slider("YOLO confidence threshold", 0.10, 0.90, 0.40, 0.05)
 
-    image_bytes = None
-    if uploaded is not None:
-        image_bytes = uploaded.getvalue()
-    elif choice != "(none)":
-        image_bytes = (IMAGE_FOLDER / choice).read_bytes()
+    image_bytes = uploaded.getvalue() if uploaded is not None else None
 
     if image_bytes:
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
