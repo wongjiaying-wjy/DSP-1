@@ -1,6 +1,8 @@
 streamlit>=1.50
 ultralytics>=8.4
 opencv-python-headless>=4.9
+sentence-transformers>=3.0
+faiss-cpu>=1.8
 pandas
 numpy
 matplotlib
