@@ -310,17 +310,55 @@ def split_question(question):
 
 MIN_SIMILARITY = 0.35
 
+# Domain query expansion: symptom words -> maintenance terms the manuals use for their causes
+SYMPTOM_TERMS = {
+    r"no flow|not (?:deliver|pump)|low flow|reduced flow|loss of flow|no discharge":
+        "primed prime priming air leakage deadheading closed valves clog impeller wear ring suction",
+    r"seal (?:fail|leak|wear)|mechanical seal|leak(?:ing|age)? (?:at|from) the seal":
+        "seal leakage packing mechanical seals shaft deflection replace",
+    r"vibrat": "bearing wear misalignment vibration analysis imbalance looseness",
+    r"overheat|hot|high temperature": "temperature lubrication cooling bearing overload",
+    r"cavitat|noisy|rattl": "cavitation suction pressure NPSH vapour bubbles impeller damage",
+    r"air leak|pressure drop|losing pressure": "leaks joints connections leak detection ultrasonic pressure drop",
+    r"high current|overload|trip": "motor overload current amperage load",
+    r"\bchecks?\b|inspect|walk-?down|before shutting|shut(?:ting)? (?:it )?down|operator|warning signs?|early signs?":
+        "check leakage packing bearing noises temperature vibration lubrication inspect",
+}
 
-def answer_part(part, etype, extra_terms, used, per_part=2):
+# Sentences from resource lists, adverts and contact details are not maintenance guidance
+NOT_GUIDANCE = re.compile(r"seminar|course|training|workshop|webinar|conference|www\.|http|e-?mail|phone|"
+                          r"fax|contact|publication|sourcebook|copyright|isbn|offers|nationwide|"
+                          r"\bfor more information|available from", re.I)
+
+
+def is_garbled(sentence):
+    # PDF extraction can merge figure labels into text, e.g. "installPacking Gland Seal Housing Figure 6."
+    words = sentence.split()
+    capitals = sum(w[:1].isupper() for w in words[1:]) / max(len(words) - 1, 1)
+    return bool(re.search(r"[a-z][A-Z][a-z]|\bFigure \d|\bTable \d", sentence)) or capitals > 0.4
+
+
+def expand_terms(text):
+    extra = []
+    for pattern, terms in SYMPTOM_TERMS.items():
+        if re.search(pattern, text, flags=re.I):
+            extra += terms.split()
+    return extra
+
+
+def answer_part(part, etype, extra_terms, used, per_part=3):
     if not set(tokenize(part)) & ALERT_WORDS:
         extra_terms = []
-    query = " ".join([part] + list(extra_terms))
-    passages = search(query, top_k=8, equipment_types=[etype, "motor"])
+    extra_terms = list(extra_terms) + expand_terms(part)
+    query = " ".join([part] + extra_terms)
+    passages = search(query, top_k=8, equipment_types=[etype, "motor", "general"])
     candidates = []
     for r in passages.itertuples():
         for sentence in re.split(r"(?<=[.!?])\s+", str(r.text)):
             sentence = " ".join(sentence.split())
-            if sentence.endswith("?") or not 40 < len(sentence) < 350 or len(content_words(sentence)) < 5:
+            if (sentence.endswith("?") or not 40 < len(sentence) < 350
+                    or len(content_words(sentence)) < 5 or NOT_GUIDANCE.search(sentence)
+                    or is_garbled(sentence)):
                 continue
             candidates.append((sentence, f"{r.title}, p.{r.page}"))
     if not candidates:
@@ -334,12 +372,14 @@ def answer_part(part, etype, extra_terms, used, per_part=2):
         ranked = [(score, c) for score, c in ranked
                   if score >= MIN_SIMILARITY and content_words(c[0]) & key_terms]
     else:
-        terms = (content_words(part) | set(extra_terms)) - GENERIC_WORDS
+        own = content_words(part) - GENERIC_WORDS
+        terms = own | (set(extra_terms) - GENERIC_WORDS)
         ranked = []
         for c in candidates:
             overlap = (content_words(c[0]) - GENERIC_WORDS) & terms
             if len(overlap) >= 2:
-                ranked.append((sum(idf.get(w, 0) for w in overlap), c))
+                # The question's own words count double compared with expansion words
+                ranked.append((sum(idf.get(w, 0) * (2 if w in own else 1) for w in overlap), c))
         ranked.sort(key=lambda x: -x[0])
 
     chosen = []
@@ -504,7 +544,7 @@ elif page == "Document Search":
     c1, c2 = st.columns([3, 1])
     query = c1.text_input("Search maintenance documents", "What causes pump cavitation?")
     scope = c2.selectbox("Manuals", ["All", "Pump", "Compressor"])
-    types = {"All": None, "Pump": ["pump", "motor"], "Compressor": ["compressor", "motor"]}[scope]
+    types = {"All": None, "Pump": ["pump", "motor", "general"], "Compressor": ["compressor", "motor", "general"]}[scope]
     if query:
         results_found = search(query, equipment_types=types)
         method = results_found["method"].iloc[0]
