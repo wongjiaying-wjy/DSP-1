@@ -1,8 +1,0 @@
-pandas
-numpy
-matplotlib
-scikit-learn
-pypdf
-pillow
-requests
-streamlit
