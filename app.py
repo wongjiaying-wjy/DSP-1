@@ -1,6 +1,7 @@
 import math
 import re
 from collections import Counter
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -8,7 +9,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from config import PROCESSED
+DATASET = Path(__file__).parent / "dataset"
 
 SENSORS = ["vibration", "temperature", "pressure", "current"]
 UNITS = {"vibration": "mm/s", "temperature": "°C", "pressure": "bar", "current": "A"}
@@ -26,11 +27,18 @@ st.caption("Evidence-grounded maintenance assistant for pumps and compressors (p
 # -----------------------------
 # 2. Load Data
 # -----------------------------
+NEEDED = ["anomaly_results.csv", "fault_events.csv", "knowledge_chunks.csv"]
+missing = [f for f in NEEDED if not (DATASET / f).exists()]
+if missing:
+    st.error("Missing files in the dataset folder: " + ", ".join(missing))
+    st.stop()
+
+
 @st.cache_data
 def load_data():
-    results = pd.read_csv(PROCESSED / "anomaly_results.csv", parse_dates=["timestamp"])
-    events = pd.read_csv(PROCESSED / "fault_events.csv", parse_dates=["start", "end"])
-    chunks = pd.read_csv(PROCESSED / "knowledge_chunks.csv")
+    results = pd.read_csv(DATASET / "anomaly_results.csv", parse_dates=["timestamp"])
+    events = pd.read_csv(DATASET / "fault_events.csv", parse_dates=["start", "end"])
+    chunks = pd.read_csv(DATASET / "knowledge_chunks.csv")
     return results, events, chunks
 
 
