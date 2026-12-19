@@ -1,34 +1,25 @@
+from pathlib import Path
+
 import matplotlib.pyplot as plt
 import pandas as pd
-
-from config import PROCESSED, REPORTS, FIGURES
 
 SENSORS = ["vibration", "temperature", "pressure", "current"]
 UNITS = {"vibration": "mm/s", "temperature": "°C", "pressure": "bar", "current": "A"}
 
-DRIVE_IDS = {
-    "sensor_features.csv": "1QMyF7ppJ4-UyjgURDyyCsX0jg9-dcbK9",
-    "fault_events.csv": "16vd5nTaM9s16o5IXlk-wcvWd4aJDvMNB",
-}
-
+# -----------------------------
+# 0. Folder Paths
+# -----------------------------
+ROOT = Path(__file__).parent
+DATASET = ROOT / "dataset"
+REPORTS = ROOT / "reports"
+FIGURES = REPORTS / "figures"
+FIGURES.mkdir(parents=True, exist_ok=True)
 
 # -----------------------------
-# 1. Load Prepared Data
+# 1. Load Data from the dataset Folder
 # -----------------------------
-def load_csv(name, dates):
-    local = PROCESSED / name
-    if local.exists():
-        print("Loading", name, "from laptop")
-        return pd.read_csv(local, parse_dates=dates)
-    print("Loading", name, "from Google Drive")
-    url = f"https://drive.google.com/uc?export=download&id={DRIVE_IDS[name]}"
-    data = pd.read_csv(url, parse_dates=dates)
-    data.to_csv(local, index=False)
-    return data
-
-
-df = load_csv("sensor_features.csv", ["timestamp"])
-events = load_csv("fault_events.csv", ["start", "end"])
+df = pd.read_csv(DATASET / "sensor_features.csv", parse_dates=["timestamp"])
+events = pd.read_csv(DATASET / "fault_events.csv", parse_dates=["start", "end"])
 
 print("\n=== 1. DATASET OVERVIEW ===")
 print("Rows, columns:", df.shape)
@@ -134,13 +125,16 @@ comparison = pd.DataFrame(rows)
 print(comparison.to_string(index=False))
 comparison.to_csv(REPORTS / "eda_fault_comparison.csv", index=False)
 
-fig, axes = plt.subplots(1, 4, figsize=(16, 4))
-groups = ["normal"] + sorted(running.loc[running["is_anomaly"] == 1, "fault_type"].unique())
-for ax, s in zip(axes, SENSORS):
-    data = [running.loc[running["fault_type"] == g, s] for g in groups]
-    ax.boxplot(data, tick_labels=groups, showfliers=False)
-    ax.set_title(f"{s} ({UNITS[s]})")
-    ax.tick_params(axis="x", rotation=60)
+fig, axes = plt.subplots(2, 4, figsize=(16, 8))
+for row, etype in enumerate(["pump", "compressor"]):
+    sub = running[running["equipment_type"] == etype]
+    groups = ["normal"] + sorted(sub.loc[sub["is_anomaly"] == 1, "fault_type"].unique())
+    for col, s in enumerate(SENSORS):
+        ax = axes[row, col]
+        data = [sub.loc[sub["fault_type"] == g, s] for g in groups]
+        ax.boxplot(data, tick_labels=groups, showfliers=False)
+        ax.set_title(f"{etype} – {s} ({UNITS[s]})")
+        ax.tick_params(axis="x", rotation=45)
 fig.tight_layout()
 fig.savefig(FIGURES / "eda_boxplot_by_fault.png", dpi=120)
 plt.close(fig)
@@ -172,14 +166,16 @@ def draw_heatmap(ax, corr, title):
     ax.set_yticks(range(len(corr.index)), corr.index)
     for i in range(len(corr.index)):
         for j in range(len(corr.columns)):
-            ax.text(j, i, f"{corr.iloc[i, j]:.2f}", ha="center", va="center", fontsize=8)
+            value = corr.iloc[i, j]
+            colour = "white" if abs(value) > 0.6 else "black"
+            ax.text(j, i, f"{value:.2f}", ha="center", va="center", fontsize=8, color=colour)
     ax.set_title(title)
     return im
 
 
 print("\n=== 10a. SENSOR CORRELATION (RUNNING, NORMAL) ===")
 cols = SENSORS + ["ambient_temp_c"]
-fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.5), gridspec_kw={"wspace": 0.6})
 for ax, etype in zip(axes, ["pump", "compressor"]):
     corr = normal_run[normal_run["equipment_type"] == etype][cols].corr()
     print(f"\n{etype}\n", corr.round(2))
