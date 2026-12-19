@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+from sklearn.ensemble import IsolationForest
 
 DATASET = Path(__file__).parent / "dataset"
 
@@ -27,16 +28,40 @@ st.caption("Evidence-grounded maintenance assistant for pumps and compressors (p
 # -----------------------------
 # 2. Load Data
 # -----------------------------
-NEEDED = ["anomaly_results.csv", "fault_events.csv", "knowledge_chunks.csv"]
-missing = [f for f in NEEDED if not (DATASET / f).exists()]
+FEATURES = SENSORS + [f"{s}_{k}" for s in SENSORS for k in ("rmean", "rstd", "roc")]
+
+missing = [f for f in ["sensor_features.csv", "fault_events.csv", "knowledge_chunks.csv"]
+           if not (DATASET / f).exists()]
 if missing:
     st.error("Missing files in the dataset folder: " + ", ".join(missing))
     st.stop()
 
 
+def run_isolation_forest(df):
+    df = df[df["monitored"] == 1]
+    scored = []
+    for etype, sub in df.groupby("equipment_type"):
+        train = sub[sub["split"] == "train"]
+        test = sub[sub["split"] == "test"].copy()
+        model = IsolationForest(n_estimators=100, random_state=42).fit(train[FEATURES])
+        threshold = np.percentile(-model.score_samples(train[FEATURES]), 99)
+        test["anomaly_score"] = -model.score_samples(test[FEATURES])
+        test["predicted"] = (test["anomaly_score"] > threshold).astype(int)
+        mean, std = train[SENSORS].mean(), train[SENSORS].std()
+        for s in SENSORS:
+            test[f"z_{s}"] = (test[s] - mean[s]) / std[s]
+        scored.append(test)
+    return pd.concat(scored)
+
+
 @st.cache_data
 def load_data():
-    results = pd.read_csv(DATASET / "anomaly_results.csv", parse_dates=["timestamp"])
+    saved = DATASET / "anomaly_results.csv"
+    if saved.exists():
+        results = pd.read_csv(saved, parse_dates=["timestamp"])
+    else:
+        features = pd.read_csv(DATASET / "sensor_features.csv", parse_dates=["timestamp"])
+        results = run_isolation_forest(features)
     events = pd.read_csv(DATASET / "fault_events.csv", parse_dates=["start", "end"])
     chunks = pd.read_csv(DATASET / "knowledge_chunks.csv")
     return results, events, chunks
