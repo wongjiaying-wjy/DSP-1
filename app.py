@@ -175,7 +175,9 @@ def describe_finding(found, coverage):
     damage = found[found["type"] == "damage"]
     if damage.empty:
         return "none", "No visible damage was detected above the confidence threshold."
-    if coverage < 10:
+    if coverage < 1:
+        severity = "minimal"
+    elif coverage < 10:
         severity = "light"
     elif coverage < 30:
         severity = "moderate"
@@ -325,6 +327,7 @@ elif page == "Image Evidence":
                 boxed, found, coverage = run_yolo(detector, image, conf)
             severity, text = describe_finding(found, coverage)
             left.image(boxed, caption="YOLOv8 detection result", use_container_width=True)
+            left.caption("Model classes: " + ", ".join(detector.names.values()))
             right.subheader("Detection result")
             c1, c2 = right.columns(2)
             c1.metric("Damage regions", int((found["type"] == "damage").sum()))
@@ -335,7 +338,8 @@ elif page == "Image Evidence":
                 right.dataframe(found, hide_index=True)
             right.info("**What this shows:** each box marks an area the model recognises, with its "
                        "confidence (0–1). Only corrosion and deformation count as damage. Severity is based "
-                       "on the damaged share of the image: light under 10%, moderate 10–30%, severe over 30%. "
+                       "on the damaged share of the image: minimal under 1%, light 1–10%, moderate 10–30%, "
+                       "severe over 30%. "
                        "Lower the threshold to see weaker detections.")
 
         st.subheader(f"Latest sensor alert for {equipment} ({labels[equipment]})")
