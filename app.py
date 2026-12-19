@@ -16,7 +16,8 @@ DATASET = Path(__file__).parent / "dataset"
 
 SENSORS = ["vibration", "temperature", "pressure", "current"]
 UNITS = {"vibration": "mm/s", "temperature": "°C", "pressure": "bar", "current": "A"}
-IMAGE_FOLDER = DATASET / "images"
+IMAGE_FOLDER = next((p for p in [DATASET / "images", Path(__file__).parent / "images"] if p.exists()),
+                    DATASET / "images")
 ROOT = Path(__file__).parent
 YOLO_MODEL = next((p for p in [ROOT / "models" / "best.pt", ROOT / "best.pt"] if p.exists()),
                   ROOT / "models" / "best.pt")
