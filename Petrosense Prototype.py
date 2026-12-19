@@ -16,8 +16,6 @@ DATASET = Path(__file__).parent / "dataset"
 
 SENSORS = ["vibration", "temperature", "pressure", "current"]
 UNITS = {"vibration": "mm/s", "temperature": "°C", "pressure": "bar", "current": "A"}
-IMAGE_FOLDER = next((p for p in [DATASET / "images", Path(__file__).parent / "images"] if p.exists()),
-                    DATASET / "images")
 ROOT = Path(__file__).parent
 YOLO_MODEL = next((p for p in [ROOT / "models" / "best.pt", ROOT / "best.pt"] if p.exists()),
                   ROOT / "models" / "best.pt")
@@ -151,8 +149,21 @@ def load_yolo():
     return load_yolo_file(str(path), info.st_size, info.st_mtime)
 
 
-def run_yolo(model, image, conf):
-    result = model.predict(image, conf=conf, verbose=False)[0]
+def run_yolo(model, image, damage_conf, equipment_conf):
+    result = model.predict(image, conf=min(damage_conf, equipment_conf), verbose=False)[0]
+
+    # Keep each detection only if it passes the threshold for its type
+    keep = []
+    for i, (c, p) in enumerate(zip(result.boxes.cls, result.boxes.conf)):
+        damage = any(w in result.names[int(c)].lower() for w in DAMAGE_WORDS)
+        if float(p) >= (damage_conf if damage else equipment_conf):
+            keep.append(i)
+    if len(keep) < len(result.boxes.cls):
+        result = result[keep] if keep else None
+    if result is None:
+        empty = pd.DataFrame(columns=["detected", "confidence", "type"])
+        return image, empty, 0.0
+
     boxed = Image.fromarray(result.plot()[:, :, ::-1])
     classes = [result.names[int(c)] for c in result.boxes.cls]
     is_damage = [any(w in c.lower() for w in DAMAGE_WORDS) for c in classes]
@@ -306,19 +317,14 @@ elif page == "Alert Explanation":
 # 8. Image Evidence Page
 # -----------------------------
 elif page == "Image Evidence":
-    st.write("Upload a photo of the equipment, or pick a sample image. "
+    st.write("Upload a photo of the equipment. "
              "YOLOv8 detects visible corrosion and deformation and estimates how much of the surface is affected.")
-    samples = (sorted(IMAGE_FOLDER.glob("*.jp*g")) + sorted(IMAGE_FOLDER.glob("*.png"))
-               if IMAGE_FOLDER.exists() else [])
     uploaded = st.file_uploader("Equipment photo", type=["jpg", "jpeg", "png"])
-    choice = st.selectbox("Or pick a sample image", ["(none)"] + [p.name for p in samples])
-    conf = st.slider("YOLO confidence threshold", 0.10, 0.90, 0.40, 0.05)
+    c1, c2 = st.columns(2)
+    damage_conf = c1.slider("Damage threshold (corrosion, deformation)", 0.05, 0.90, 0.20, 0.05)
+    equipment_conf = c2.slider("Equipment threshold (pipes)", 0.05, 0.90, 0.40, 0.05)
 
-    image_bytes = None
-    if uploaded is not None:
-        image_bytes = uploaded.getvalue()
-    elif choice != "(none)":
-        image_bytes = (IMAGE_FOLDER / choice).read_bytes()
+    image_bytes = uploaded.getvalue() if uploaded is not None else None
 
     if image_bytes:
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
@@ -330,7 +336,7 @@ elif page == "Image Evidence":
                         "in the repository, then reboot the app.")
         else:
             with st.spinner("Detecting corrosion..."):
-                boxed, found, coverage = run_yolo(detector, image, conf)
+                boxed, found, coverage = run_yolo(detector, image, damage_conf, equipment_conf)
             severity, text = describe_finding(found, coverage)
             left.image(boxed, caption="YOLOv8 detection result", use_container_width=True)
             left.caption("Model classes: " + ", ".join(detector.names.values()))
@@ -346,7 +352,8 @@ elif page == "Image Evidence":
                        "confidence (0–1). Only corrosion and deformation count as damage. Severity is based "
                        "on the damaged share of the image: minimal under 1%, light 1–10%, moderate 10–30%, "
                        "severe over 30%. "
-                       "Lower the threshold to see weaker detections.")
+                       "The damage threshold is set lower than the equipment threshold because missing damage "
+                       "is more costly than a false alarm. Lower it to see weaker detections.")
 
         st.subheader(f"Latest sensor alert for {equipment} ({labels[equipment]})")
         if alerts.empty:
@@ -414,3 +421,4 @@ elif page == "Maintenance Chatbot":
                 "the guidance lists manual sentences that match the question and the deviating sensors, "
                 "each with its source page so it can be checked.")
         st.caption("Final maintenance decisions remain with qualified personnel.")
+
