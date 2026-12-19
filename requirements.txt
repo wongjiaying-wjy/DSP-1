@@ -1,0 +1,10 @@
+streamlit>=1.50
+ultralytics>=8.4
+opencv-python-headless>=4.9
+pandas
+numpy
+matplotlib
+scikit-learn
+pypdf
+pillow
+requests
