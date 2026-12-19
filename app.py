@@ -1,4 +1,4 @@
-import base64
+
 import io
 import json
 import math
@@ -9,7 +9,6 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import requests
 from PIL import Image
 import streamlit as st
 from sklearn.ensemble import IsolationForest
@@ -18,12 +17,12 @@ DATASET = Path(__file__).parent / "dataset"
 
 SENSORS = ["vibration", "temperature", "pressure", "current"]
 UNITS = {"vibration": "mm/s", "temperature": "°C", "pressure": "bar", "current": "A"}
-OLLAMA_URL = "http://localhost:11434"
-CHAT_MODEL = "llama3.2:3b"
-VISION_MODEL = "llava"
 IMAGE_FOLDER = DATASET / "images"
-YOLO_MODEL = Path(__file__).parent / "models" / "best.pt"
-YOLO_METRICS = Path(__file__).parent / "results" / "yolo_metrics.json"
+ROOT = Path(__file__).parent
+YOLO_MODEL = next((p for p in [ROOT / "models" / "best.pt", ROOT / "best.pt"] if p.exists()),
+                  ROOT / "models" / "best.pt")
+YOLO_METRICS = next((p for p in [ROOT / "results" / "yolo_metrics.json", ROOT / "yolo_metrics.json"]
+                     if p.exists()), ROOT / "results" / "yolo_metrics.json")
 Z_LIMIT = 3
 
 # -----------------------------
@@ -122,14 +121,15 @@ machine = results[results["equipment_id"] == equipment]
 alerts = machine[machine["predicted"] == 1]
 
 # -----------------------------
-# 4b. Image Evidence: YOLO Detector and Vision-Language Model
+# 4b. Image Evidence: YOLO Corrosion Segmentation
 # -----------------------------
 @st.cache_resource
 def load_yolo():
-    if not YOLO_MODEL.exists():
+    path = YOLO_MODEL if YOLO_MODEL.exists() else next(ROOT.glob("**/*.pt"), None)
+    if path is None:
         return None
     from ultralytics import YOLO
-    return YOLO(str(YOLO_MODEL))
+    return YOLO(str(path))
 
 
 def run_yolo(model, image, conf):
@@ -139,26 +139,52 @@ def run_yolo(model, image, conf):
         {"damage": result.names[int(c)], "confidence": round(float(p), 2)}
         for c, p in zip(result.boxes.cls, result.boxes.conf)
     ], columns=["damage", "confidence"])
-    return boxed, found
 
-
-def describe_with_vlm(image_bytes, found):
-    if found.empty:
-        context = "An object detector found no corrosion in this image."
+    # Share of the image covered by corrosion (from masks, or boxes if no masks)
+    if result.masks is not None and len(result.masks):
+        covered = result.masks.data.cpu().numpy().max(axis=0).mean()
     else:
-        items = ", ".join(f"{r.damage} ({r.confidence:.2f})" for r in found.itertuples())
-        context = f"An object detector found: {items}."
-    prompt = (f"You are inspecting a photo of industrial equipment. {context} "
-              "Check the image yourself and reply only with JSON using these keys: "
-              '"condition" (one of: normal, corrosion, crack_or_surface_defect, leak, other), '
-              '"severity" (none, light, moderate or severe), '
-              '"description" (one or two sentences on what is visible and where). '
-              "Describe only what you can see. If unsure, say so.")
-    r = requests.post(f"{OLLAMA_URL}/api/chat", json={
-        "model": VISION_MODEL, "format": "json", "stream": False, "options": {"temperature": 0},
-        "messages": [{"role": "user", "content": prompt,
-                      "images": [base64.b64encode(image_bytes).decode()]}]}, timeout=300)
-    return r.json()["message"]["content"]
+        h, w = result.orig_shape
+        canvas = np.zeros((h, w), dtype=bool)
+        for x1, y1, x2, y2 in result.boxes.xyxy.cpu().numpy().astype(int):
+            canvas[y1:y2, x1:x2] = True
+        covered = canvas.mean()
+    return boxed, found, float(covered) * 100
+
+
+def describe_finding(found, coverage):
+    if found.empty:
+        return "none", "No visible corrosion was detected above the confidence threshold."
+    if coverage < 10:
+        severity = "light"
+    elif coverage < 30:
+        severity = "moderate"
+    else:
+        severity = "severe"
+    text = (f"{len(found)} corrosion region(s) detected, covering about {coverage:.0f}% of the "
+            f"image (highest confidence {found['confidence'].max():.2f}). "
+            f"The visible corrosion is classed as {severity}.")
+    return severity, text
+
+
+def summarise_passages(question, passages, extra_terms, max_sentences=4):
+    terms = set(tokenize(question)) | set(extra_terms)
+    picked = []
+    for r in passages.itertuples():
+        for sentence in re.split(r"(?<=[.!?])\s+", str(r.text)):
+            words = set(tokenize(sentence))
+            score = len(words & terms)
+            if score >= 2 and 40 < len(sentence) < 400:
+                picked.append((score, sentence.strip(), f"{r.title}, p.{r.page}"))
+    picked.sort(key=lambda x: -x[0])
+    seen, answer = set(), []
+    for _, sentence, source in picked:
+        if sentence not in seen:
+            seen.add(sentence)
+            answer.append(f"- {sentence} [{source}]")
+        if len(answer) == max_sentences:
+            break
+    return answer
 
 
 # -----------------------------
@@ -214,7 +240,7 @@ elif page == "Alert Explanation":
 # -----------------------------
 elif page == "Image Evidence":
     st.write("Upload a photo of the equipment, or pick a sample image. "
-             "YOLO locates visible corrosion, then the vision-language model describes it.")
+             "YOLOv8 outlines visible corrosion and estimates how much of the surface is affected.")
     samples = (sorted(IMAGE_FOLDER.glob("*.jp*g")) + sorted(IMAGE_FOLDER.glob("*.png"))
                if IMAGE_FOLDER.exists() else [])
     uploaded = st.file_uploader("Equipment photo", type=["jpg", "jpeg", "png"])
@@ -230,40 +256,25 @@ elif page == "Image Evidence":
     if image_bytes:
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         left, right = st.columns(2)
-
-        # Step 1: YOLO detection
         detector = load_yolo()
-        found = pd.DataFrame(columns=["damage", "confidence"])
         if detector is None:
             left.image(image, caption="Inspected image", use_container_width=True)
-            right.info("YOLO model not found. Train it with scripts/train_yolo_colab.py "
-                       "and save it as models/best.pt.")
+            right.error("YOLO model not found. Put the trained model at models/best.pt "
+                        "in the repository, then reboot the app.")
         else:
-            boxed, found = run_yolo(detector, image, conf)
-            left.image(boxed, caption="YOLO detections", use_container_width=True)
-            right.subheader("1. YOLO detection")
-            if found.empty:
-                right.write("No corrosion detected above the threshold.")
-            else:
+            with st.spinner("Detecting corrosion..."):
+                boxed, found, coverage = run_yolo(detector, image, conf)
+            severity, text = describe_finding(found, coverage)
+            left.image(boxed, caption="YOLOv8 corrosion segmentation", use_container_width=True)
+            right.subheader("Detection result")
+            c1, c2 = right.columns(2)
+            c1.metric("Corrosion regions", len(found))
+            c2.metric("Surface affected", f"{coverage:.0f}%")
+            right.write(f"**Severity:** {severity}")
+            right.write(f"**Description:** {text}")
+            if not found.empty:
                 right.dataframe(found, hide_index=True)
 
-        # Step 2: VLM description
-        right.subheader("2. Vision-language description")
-        try:
-            with st.spinner("Describing the image with the vision-language model..."):
-                answer = describe_with_vlm(image_bytes, found)
-            try:
-                finding = json.loads(answer)
-                right.metric("Visible condition", str(finding.get("condition", "unknown")).replace("_", " "))
-                right.write(f"**Severity:** {finding.get('severity', 'unknown')}")
-                right.write(f"**Description:** {finding.get('description', '')}")
-            except json.JSONDecodeError:
-                right.write(answer)
-        except requests.exceptions.ConnectionError:
-            right.warning("Ollama is not running, so there is no image description here. "
-                          f"Run it locally with: ollama pull {VISION_MODEL}")
-
-        # Step 3: Link to the sensor alert
         st.subheader(f"Latest sensor alert for {equipment}")
         if alerts.empty:
             st.info("No sensor alerts for this equipment.")
@@ -294,28 +305,34 @@ elif page == "Document Search":
 # 10. Maintenance Chatbot Page
 # -----------------------------
 elif page == "Maintenance Chatbot":
+    st.write("Ask a maintenance question. The answer is built from the sensor evidence and "
+             "the most relevant passages in the maintenance manuals, with sources.")
     question = st.text_input("Ask a maintenance question",
                              f"Why was {equipment} flagged and what should I check?")
     if st.button("Ask"):
         latest = alerts.sort_values("anomaly_score", ascending=False).head(1)
-        evidence = "No alert."
-        if not latest.empty:
+        deviating = []
+        if latest.empty:
+            st.write("**Sensor evidence:** no alerts for this equipment.")
+        else:
             a = latest.iloc[0]
-            deviating = [f"{s} z={a[f'z_{s}']:.1f}" for s in SENSORS if abs(a[f"z_{s}"]) > Z_LIMIT]
-            evidence = f"Alert at {a['timestamp']}, score {a['anomaly_score']:.3f}. Deviating: {', '.join(deviating) or 'none'}."
-        passages = search(question)
-        context = "\n\n".join(f"[{r.title}, p.{r.page}] {r.text}" for r in passages.itertuples())
-        prompt = (f"Sensor evidence: {evidence}\n\nMaintenance passages:\n{context}\n\nQuestion: {question}\n"
-                  "Answer only from the evidence, cite sources in brackets, suggest inspections only, "
-                  "and end with: Final maintenance decisions remain with qualified personnel.")
-        st.write("**Sensor evidence:**", evidence)
-        try:
-            r = requests.post(f"{OLLAMA_URL}/api/chat", json={
-                "model": CHAT_MODEL, "messages": [{"role": "user", "content": prompt}],
-                "stream": False, "options": {"temperature": 0}}, timeout=300)
-            st.write("**PetroSense:**", r.json()["message"]["content"])
-        except requests.exceptions.ConnectionError:
-            st.warning("Ollama is not running, so only the retrieved evidence is shown.")
+            deviating = [s for s in SENSORS if abs(a[f"z_{s}"]) > Z_LIMIT]
+            details = ", ".join(f"{s} z = {a[f'z_{s}']:.1f}" for s in deviating) or "none above 3"
+            st.write(f"**Sensor evidence:** strongest alert at {a['timestamp']}, anomaly score "
+                     f"{a['anomaly_score']:.3f}. Deviating sensors: {details}.")
+
+        etype = machine["equipment_type"].iloc[0]
+        query = " ".join([question, etype] + deviating)
+        passages = search(query)
+        answer = summarise_passages(query, passages, [etype] + deviating)
+
+        st.write("**Relevant guidance from the manuals:**")
+        if answer:
+            st.markdown("\n".join(answer))
+        else:
+            st.write("No passage matched the question closely. Try more specific terms, "
+                     "for example 'pump bearing vibration'.")
         st.write("**Sources:**")
         for r in passages.itertuples():
             st.write(f"- {r.title}, p.{r.page}")
+        st.caption("Final maintenance decisions remain with qualified personnel.")
