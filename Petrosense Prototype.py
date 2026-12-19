@@ -84,7 +84,7 @@ def load_data():
 results, events, chunks = load_data()
 
 # -----------------------------
-# 3. BM25 Keyword Search
+# 3. Hybrid Document Search (BM25 + FAISS)
 # -----------------------------
 def tokenize(text):
     return re.findall(r"[a-z0-9]+", str(text).lower())
@@ -138,7 +138,7 @@ chunk_vectors = embed_chunks(tuple(chunks["text"]))
 def build_vector_index(vectors):
     try:
         import faiss
-        index = faiss.IndexFlatIP(vectors.shape[1])   # inner product = cosine on normalised vectors
+        index = faiss.IndexFlatIP(vectors.shape[1])
         index.add(np.ascontiguousarray(vectors, dtype="float32"))
         return index
     except Exception:
@@ -146,6 +146,7 @@ def build_vector_index(vectors):
 
 
 vector_index = build_vector_index(chunk_vectors) if chunk_vectors is not None else None
+vector_store = "FAISS" if vector_index is not None else "NumPy"
 
 
 def dense_scores(query):
@@ -172,7 +173,6 @@ def bm25_scores(query, k1=1.5, b=0.75):
 
 STRONG_JUNK = r"ISBN|Author:|Published:|P\.\s?O\. Box|Phone:|Fax:|Tel(?:ephone)?:|E-?mail:"
 WEAK_JUNK = r"Tip Sheet|Information Center|www\.|Web site|Website|For more information|available from|Contact"
-# Book lists, contact details and software adverts from the manuals' resource appendices
 junk_chunks = (chunks["text"].str.contains(STRONG_JUNK, case=False, regex=True)
                | (chunks["text"].str.count(f"(?i){WEAK_JUNK}") >= 2)).to_numpy()
 
@@ -186,7 +186,6 @@ def search(query, top_k=5, equipment_types=None):
         top = np.argsort(-keyword)[:top_k]
         return chunks.iloc[top].assign(score=keyword[top], method="BM25")
 
-    # Hybrid retrieval: rank by BM25 and by meaning (cosine similarity), then fuse with RRF
     semantic = np.where(allowed, dense_scores(query), -np.inf)
     fused = np.zeros(len(chunks))
     for scores in (keyword, semantic):
@@ -212,7 +211,7 @@ machine = results[results["equipment_id"] == equipment]
 alerts = machine[machine["predicted"] == 1]
 
 # -----------------------------
-# 4b. Image Evidence: YOLO Corrosion Segmentation
+# 5. Image Detection (YOLO)
 # -----------------------------
 @st.cache_resource
 def load_yolo_file(path, size, modified):
@@ -231,7 +230,6 @@ def load_yolo():
 def run_yolo(model, image, damage_conf, equipment_conf):
     result = model.predict(image, conf=min(damage_conf, equipment_conf), verbose=False)[0]
 
-    # Keep each detection only if it passes the threshold for its type
     keep = []
     for i, (c, p) in enumerate(zip(result.boxes.cls, result.boxes.conf)):
         damage = any(w in result.names[int(c)].lower() for w in DAMAGE_WORDS)
@@ -252,7 +250,6 @@ def run_yolo(model, image, damage_conf, equipment_conf):
         "type": ["damage" if d else "equipment" for d in is_damage],
     })
 
-    # Share of the image covered by damage only (pipes and other equipment are not counted)
     h, w = result.orig_shape
     covered = np.zeros((h, w), dtype=bool)
     if result.masks is not None and len(result.masks):
@@ -286,6 +283,9 @@ def describe_finding(found, coverage):
     return severity, text
 
 
+# -----------------------------
+# 6. Chatbot Answer Helpers
+# -----------------------------
 STOPWORDS = set("""a an the and or of to in on for with is are was were be do does you your i it this that
 what how when why which who if at by from as during can should would could my our their its
 there then than so not no any all also into out up down about over""".split())
@@ -320,7 +320,7 @@ def split_question(question):
         if len(content_words(p)) >= 3 or not parts:
             parts.append(p)
         else:
-            parts[-1] = f"{parts[-1]}, and {p}"   # keep short follow-ups (e.g. "what is the step-by-step fix")
+            parts[-1] = f"{parts[-1]}, and {p}"
     return parts or [question]
 
 
@@ -334,9 +334,8 @@ SCHEDULE_PATTERN = re.compile(r"\b(?:daily|weekly|monthly|quarterly|yearly|annua
 
 
 def missing_terms(part, etype, found):
-    # Standards (e.g. "API 610") or schedules (e.g. weekly vs monthly) the manuals do not cover
     keep = chunks["equipment_type"].isin([etype, "motor", "general"]).to_numpy() & ~junk_chunks
-    docs = " ".join(chunks[keep]["text"]).lower()   # guidance only, not the standards lists in appendices
+    docs = " ".join(chunks[keep]["text"]).lower()
     gaps = [m for m in dict.fromkeys(STANDARD_PATTERN.findall(part))
             if re.sub(r"\s", "", m.lower()) not in docs.replace(" ", "")]
     asked = SCHEDULE_PATTERN.findall(part)
@@ -347,7 +346,6 @@ def missing_terms(part, etype, found):
 
 MIN_SIMILARITY = 0.35
 
-# Domain query expansion: symptom words -> maintenance terms the manuals use for their causes
 SYMPTOM_TERMS = {
     r"no flow|not (?:deliver|pump)|low flow|reduced flow|loss of flow|no discharge":
         "primed prime priming air leakage deadheading closed valves clog impeller wear ring suction",
@@ -363,14 +361,12 @@ SYMPTOM_TERMS = {
         "check leakage packing bearing noises temperature vibration lubrication inspect",
 }
 
-# Sentences from resource lists, adverts and contact details are not maintenance guidance
 NOT_GUIDANCE = re.compile(r"seminar|course|training|workshop|webinar|conference|www\.|http|e-?mail|phone|"
                           r"fax|contact|publication|sourcebook|copyright|isbn|offers|nationwide|"
                           r"\bfor more information|available from", re.I)
 
 
 def is_garbled(sentence):
-    # PDF extraction can merge figure labels into text, e.g. "installPacking Gland Seal Housing Figure 6."
     words = sentence.split()
     capitals = sum(w[:1].isupper() for w in words[1:]) / max(len(words) - 1, 1)
     return bool(re.search(r"[a-z][A-Z][a-z]|\bFigure \d|\bTable \d", sentence)) or capitals > 0.4
@@ -410,13 +406,12 @@ def answer_part(part, etype, extra_terms, used, per_part=3):
             if (sentence.endswith("?") or not 40 < len(sentence) < 350
                     or len(content_words(sentence)) < 5 or NOT_GUIDANCE.search(sentence)
                     or is_garbled(sentence) or not sentence[0].isupper() or sentence[-1] not in ".!"):
-                continue   # also skips fragments cut mid-sentence at a chunk boundary
+                continue
             candidates.append((sentence, f"{r.title}, p.{r.page}"))
     if not candidates:
         return []
 
     if chunk_vectors is not None:
-        # Rank sentences by meaning: cosine similarity between the question and each sentence
         sims = embed([s for s, _ in candidates]) @ embed([query])[0]
         key_terms = (content_words(part) | set(extra_terms)) - GENERIC_WORDS
         ranked = sorted(zip(sims, candidates), key=lambda x: -x[0])
@@ -429,7 +424,6 @@ def answer_part(part, etype, extra_terms, used, per_part=3):
         for c in candidates:
             overlap = (content_words(c[0]) - GENERIC_WORDS) & terms
             if len(overlap) >= 2:
-                # The question's own words count double compared with expansion words
                 ranked.append((sum(idf.get(w, 0) * (2 if w in own else 1) for w in overlap), c))
         ranked.sort(key=lambda x: -x[0])
 
@@ -445,9 +439,21 @@ def answer_part(part, etype, extra_terms, used, per_part=3):
 
 
 # -----------------------------
-# 5. Overview Page
+# 7. Overview Page
 # -----------------------------
 if page == "Overview":
+    summary = (results.groupby(["equipment_id", "equipment_type", "site"])
+               .agg(readings=("predicted", "size"), alerts=("predicted", "sum"))
+               .reset_index())
+    summary["alert_rate_%"] = (summary["alerts"] / summary["readings"] * 100).round(1)
+    worst = summary.sort_values("alerts", ascending=False).iloc[0]
+
+    st.header("Overview")
+    st.info(f"**What this shows:** how often each machine produced alerts during the monitoring period. "
+            f"**{worst['equipment_id']}** ({worst['equipment_type']} at {worst['site']}) has the most alerts "
+            f"({int(worst['alerts']):,}, or {worst['alert_rate_%']}% of its readings), so it should be checked "
+            "first. A higher alert rate means the machine spent more time running abnormally.")
+
     st.subheader("How it works")
     st.markdown(
         "- **Anomaly Monitoring:** Isolation Forest learns how each pump and compressor normally runs "
@@ -457,30 +463,52 @@ if page == "Overview":
         "- **Image Evidence:** YOLOv8 finds visible corrosion and deformation in equipment photos and "
         "estimates how much of the surface is affected.\n"
         "- **Document Search:** finds the most relevant passages in maintenance manuals for a question.\n"
-        "- **Maintenance Chatbot:** combines the sensor evidence with manual passages into an answer, "
-        "with the source of each statement.\n\n"
-        "Select a machine in the sidebar first. All pages then show results for that machine."
+        "- **Maintenance Chatbot:** combines the machine's sensor evidence with manual passages into an "
+        "answer, with the source of each statement.\n\n"
+        "Select a machine in the sidebar first. The monitoring, explanation, image and chatbot pages then "
+        "show results for that machine."
     )
-    summary = (results.groupby(["equipment_id", "equipment_type", "site"])
-               .agg(readings=("predicted", "size"), alerts=("predicted", "sum"))
-               .reset_index())
+
+    st.subheader("What is an alert?")
+    st.markdown(
+        "1. **Each machine records a reading every 10 minutes**, with four values: vibration, "
+        "temperature, pressure and motor current. That is 144 readings a day per machine.\n"
+        "2. **The model learns what normal looks like** from the first 7 days of normal running.\n"
+        "3. **Every new reading gets an anomaly score.** The more unusual the reading compared with "
+        "normal, the higher the score.\n"
+        "4. **A reading becomes an alert** when its score is higher than 99% of the normal readings.\n\n"
+        "One alert is one abnormal 10-minute reading, not one breakdown. A fault that lasts 10 hours "
+        "can produce around 60 alerts in a row. An alert means *something is unusual here*. It is a "
+        "signal of where to look, not a confirmed fault: about 9 in 10 alerts match a real fault, and "
+        "the final decision stays with a technician."
+    )
+
+    st.subheader("Alerts by equipment")
     c1, c2, c3 = st.columns(3)
     c1.metric("Equipment monitored", summary["equipment_id"].nunique())
     c2.metric("Readings analysed", f"{len(results):,}")
-    c3.metric("Readings flagged", f"{int(results['predicted'].sum()):,}")
-    st.subheader("Alerts by equipment")
-    summary["alert_rate_%"] = (summary["alerts"] / summary["readings"] * 100).round(1)
-    st.dataframe(summary.rename(columns={"equipment_id": "equipment ID", "equipment_type": "type"}),
+    c3.metric("Readings flagged as alerts", f"{int(results['predicted'].sum()):,}")
+    st.dataframe(summary.rename(columns={"equipment_id": "equipment ID", "equipment_type": "type",
+                                         "readings": "readings (10-min)", "alerts": "alerts"}),
                  use_container_width=True, hide_index=True)
-    worst = summary.sort_values("alerts", ascending=False).iloc[0]
-    st.info(f"**What this shows:** {worst['equipment_id']} ({worst['equipment_type']} at {worst['site']}) has the most flagged "
-            f"readings ({int(worst['alerts']):,}, {worst['alert_rate_%']}% of its readings), so it should be "
-            "checked first. A higher alert rate means the machine spent more time running abnormally.")
 
 # -----------------------------
-# 6. Anomaly Monitoring Page
+# 8. Anomaly Monitoring Page
 # -----------------------------
 elif page == "Anomaly Monitoring":
+    st.header(f"Anomaly Monitoring: {equipment} ({labels[equipment]})")
+    if alerts.empty:
+        st.info("**What this shows:** no readings were flagged, so this machine ran within its normal range.")
+    else:
+        st.info(f"**What this shows:** each point on the charts is one 10-minute reading. "
+                f"**{len(alerts):,} readings** were flagged as alerts, between "
+                f"{alerts['timestamp'].min():%d %b %H:%M} and {alerts['timestamp'].max():%d %b %H:%M}.\n\n"
+                "- **Top chart:** the selected sensor over time. **Red dots** are readings flagged as alerts.\n"
+                "- **Bottom chart:** the anomaly score of each reading. The higher the line, the more unusual "
+                "the reading. Readings above the model's threshold become alerts.\n\n"
+                "A single red dot can be a short spike or a false alarm. A **long cluster of red dots** lasting "
+                "several hours points to a developing fault. Sharp drops to low values are times when the "
+                "machine was idle and are not monitored.")
     sensor = st.selectbox("Sensor", SENSORS)
     fig, axes = plt.subplots(2, 1, figsize=(12, 5), sharex=True)
     axes[0].plot(machine["timestamp"], machine[sensor], lw=0.6)
@@ -490,55 +518,57 @@ elif page == "Anomaly Monitoring":
     axes[1].plot(machine["timestamp"], machine["anomaly_score"], lw=0.6, color="purple")
     axes[1].set_ylabel("anomaly score")
     st.pyplot(fig)
-    st.write(f"{len(alerts):,} readings flagged for {equipment} ({labels[equipment]}).")
-    if alerts.empty:
-        st.info("**What this shows:** no readings were flagged, so this machine ran within its normal range.")
-    else:
-        st.info(f"**What this shows:** the top chart is the {sensor} reading over time, and red dots are "
-                "readings flagged as abnormal. The bottom chart is the anomaly score: the higher it is, "
-                "the more unusual the reading. Clusters of red dots that last for hours point to a developing "
-                f"fault. Alerts for this machine run from {alerts['timestamp'].min():%d %b %H:%M} "
-                f"to {alerts['timestamp'].max():%d %b %H:%M}.")
 
 # -----------------------------
-# 7. Alert Explanation Page
+# 9. Alert Explanation Page
 # -----------------------------
 elif page == "Alert Explanation":
+    st.header(f"Alert Explanation: {equipment} ({labels[equipment]})")
     if alerts.empty:
-        st.info("No alerts for this equipment.")
+        st.info("**What this shows:** no alerts were raised for this machine, so there is nothing to explain.")
     else:
         top_alerts = alerts.sort_values("anomaly_score", ascending=False).head(20)
-        choice = st.selectbox("Alert", top_alerts["timestamp"].astype(str))
+        choice = st.selectbox("Alert (the 20 most unusual readings, highest score first)",
+                              top_alerts["timestamp"].astype(str))
         alert = top_alerts[top_alerts["timestamp"].astype(str) == choice].iloc[0]
-        st.metric("Anomaly score", f"{alert['anomaly_score']:.3f}")
         z = pd.DataFrame({"sensor": SENSORS,
                           "value": [round(alert[s], 2) for s in SENSORS],
                           "z_score": [round(alert[f"z_{s}"], 1) for s in SENSORS]})
         z["status"] = np.where(z["z_score"].abs() > Z_LIMIT,
                                np.where(z["z_score"] > 0, "above normal", "below normal"), "normal")
-        st.dataframe(z.sort_values("z_score", key=abs, ascending=False), hide_index=True)
-        st.bar_chart(z.set_index("sensor")["z_score"])
         top = z.loc[z["z_score"].abs().idxmax()]
         direction = "above" if top["z_score"] > 0 else "below"
+        how_to_read = ("\n\n**How to read it:** the **z-score** shows how far each sensor is from its normal "
+                       "level, in standard deviations. Between -3 and +3 is normal. A positive value means "
+                       "higher than normal and a negative value means lower. The further from 0, the more "
+                       "abnormal. Use this as a starting point for inspection, not a confirmed diagnosis.")
         if abs(top["z_score"]) > Z_LIMIT:
             cause = LIKELY_CAUSE.get((top["sensor"], direction), "an abnormal operating condition")
-            st.info(f"**What this shows:** this alert is mainly caused by **{top['sensor']}**, which is "
-                    f"{abs(top['z_score']):.1f} standard deviations {direction} normal. This pattern is often "
-                    f"linked to {cause}. A z-score beyond ±3 is treated as abnormal. Use this as a starting "
-                    "point for inspection, not as a confirmed diagnosis.")
+            st.info(f"**What this shows:** the alert at {choice} is mainly caused by **{top['sensor']}**, "
+                    f"which is {abs(top['z_score']):.1f} standard deviations {direction} normal. This pattern is "
+                    f"often linked to {cause}." + how_to_read)
         else:
-            st.info("**What this shows:** no single sensor is beyond ±3 standard deviations, so the alert "
-                    "comes from a combination of small changes or from the rolling trend features.")
+            st.info("**What this shows:** no single sensor is beyond ±3 standard deviations, so this alert "
+                    "comes from a combination of small changes or from the rolling trend features." + how_to_read)
+        st.metric("Anomaly score", f"{alert['anomaly_score']:.3f}")
+        st.dataframe(z.sort_values("z_score", key=abs, ascending=False), hide_index=True)
+        st.bar_chart(z.set_index("sensor")["z_score"])
 
 # -----------------------------
-# 8. Image Evidence Page
+# 10. Image Evidence Page
 # -----------------------------
 elif page == "Image Evidence":
-    st.info(f"**Inspecting: {equipment} ({labels[equipment]}).** Upload a photo of this machine or its "
-            "connected piping. The result is shown next to this machine's latest sensor alert. "
-            "Change the machine in the sidebar.")
-    st.write("Upload a photo of the equipment. "
-             "YOLOv8 detects visible corrosion and deformation and estimates how much of the surface is affected.")
+    st.header(f"Image Evidence: {equipment} ({labels[equipment]})")
+    st.info("**What this shows:** upload a photo of this machine or its connected piping. YOLOv8 detects "
+            "visible **corrosion**, **deformation** and **gas pipelines**, and estimates how much of the "
+            "surface is damaged.\n\n"
+            "- Each box marks an area the model recognises, with its confidence from 0 to 1.\n"
+            "- Only corrosion and deformation count as damage. Pipelines are shown as equipment.\n"
+            "- **Severity** is based on the damaged share of the image: minimal under 1%, light 1–10%, "
+            "moderate 10–30%, severe over 30%.\n"
+            "- The damage threshold (0.20) is lower than the equipment threshold (0.40) because missing "
+            "damage is more costly than a false alarm. Lower a threshold to see weaker detections.\n"
+            "- Tick the confirmation box to show the result next to this machine's latest sensor alert.")
     uploaded = st.file_uploader("Equipment photo", type=["jpg", "jpeg", "png"])
     confirmed = st.checkbox(f"This photo is of {equipment} ({labels[equipment]}) or its connected piping")
     c1, c2 = st.columns(2)
@@ -569,12 +599,6 @@ elif page == "Image Evidence":
             right.write(f"**Description:** {text}")
             if not found.empty:
                 right.dataframe(found, hide_index=True)
-            right.info("**What this shows:** each box marks an area the model recognises, with its "
-                       "confidence (0–1). Only corrosion and deformation count as damage. Severity is based "
-                       "on the damaged share of the image: minimal under 1%, light 1–10%, moderate 10–30%, "
-                       "severe over 30%. "
-                       "The damage threshold is set lower than the equipment threshold because missing damage "
-                       "is more costly than a false alarm. Lower it to see weaker detections.")
 
         if not confirmed:
             st.warning(f"The detection is shown but **not linked to {equipment}**, because the photo has not "
@@ -598,9 +622,21 @@ elif page == "Image Evidence":
             st.json(json.loads(YOLO_METRICS.read_text()))
 
 # -----------------------------
-# 9. Document Search Page
+# 11. Document Search Page
 # -----------------------------
 elif page == "Document Search":
+    st.header("Document Search")
+    if chunk_vectors is not None:
+        st.info("**What this shows:** the five manual passages that best answer your question, closest match "
+                "first. Each result shows its most relevant sentence, with the full passage underneath.\n\n"
+                "The search combines **keyword search** (BM25), which finds exact terms, with **semantic "
+                f"search** ({vector_store} vector index), which finds passages with the same meaning in "
+                "different words. The two rankings are merged with Reciprocal Rank Fusion. This page searches "
+                "all manuals and is not linked to the machine selected in the sidebar.")
+    else:
+        st.info("**What this shows:** the five manual passages that best match your words (BM25 keyword "
+                "search), closest match first. Semantic search is not available, so passages must share "
+                "words with the question.")
     c1, c2 = st.columns([3, 1])
     query = c1.text_input("Search maintenance documents", "What causes pump cavitation?")
     scope = c2.selectbox("Manuals", ["All", "Pump", "Compressor"])
@@ -613,7 +649,7 @@ elif page == "Document Search":
             st.caption(f"Searching the {scope.lower()} manuals, based on your question.")
         expanded_query = " ".join([query] + expand_terms(query))
         results_found = search(expanded_query, top_k=15, equipment_types=types)
-        results_found = results_found.drop_duplicates(["title", "page"]).head(5)   # one result per page
+        results_found = results_found.drop_duplicates(["title", "page"]).head(5)
         method = results_found["method"].iloc[0]
         for rank, (_, row) in enumerate(results_found.iterrows(), start=1):
             best = key_sentence(expanded_query, row["text"])
@@ -622,23 +658,20 @@ elif page == "Document Search":
                 st.markdown(f"> {best}")
             with st.expander("Show full passage"):
                 st.write(row["text"])
-        if method == "Hybrid":
-            st.info("**What this shows:** the five manual passages that best answer your question. "
-                    "Results combine keyword search (BM25), which finds exact terms, with semantic search, "
-                    "which finds passages with the same meaning in different words (stored in a "
-                    f"{results_found['index'].iloc[0]} vector index). The two rankings are merged with "
-                    "Reciprocal Rank Fusion. Result 1 is the closest match.")
-        else:
-            st.info("**What this shows:** the five manual passages that best match your words (BM25 keyword "
-                    "search). Semantic search is not available, so passages must share words with the question.")
 
 # -----------------------------
-# 10. Maintenance Chatbot Page
+# 12. Maintenance Chatbot Page
 # -----------------------------
 elif page == "Maintenance Chatbot":
     selected_type = machine["equipment_type"].iloc[0]
-    st.info(f"**Answering for: {equipment} ({labels[equipment]}).** The answer uses this machine's "
-            f"sensor evidence and the {selected_type} manuals. Change the machine in the sidebar.")
+    st.header(f"Maintenance Chatbot: {equipment} ({labels[equipment]})")
+    st.info(f"**What this shows:** answers to maintenance questions about **{equipment}**.\n\n"
+            "- **Sensor evidence:** this machine's strongest alert and the sensors that caused it.\n"
+            f"- **Guidance:** sentences from the {selected_type} manuals that answer each part of your "
+            "question, each with its source page so it can be checked.\n"
+            "- If the manuals do not cover something, the answer says so. Safety procedures such as Permit "
+            "to Work or Lockout/Tagout are never answered from the manuals.\n\n"
+            "Change the machine in the sidebar to ask about another machine.")
     question = st.text_input("Ask a maintenance question",
                              f"Why was {equipment} ({labels[equipment]}) flagged and what should I check?")
     ask = st.button("Ask")
@@ -676,7 +709,7 @@ elif page == "Maintenance Chatbot":
                            "site's approved PTW and isolation procedures, gas testing requirements and DOSH "
                            "regulations, and get authorisation from the area authority before any work starts.")
                 continue
-            search_text = part if i == 0 else f"{part} {topic}"   # follow-ups keep the first part's topic
+            search_text = part if i == 0 else f"{part} {topic}"
             found = answer_part(search_text, etype, deviating, used)
             gaps = missing_terms(part, etype, found)
             if gaps:
@@ -694,7 +727,4 @@ elif page == "Maintenance Chatbot":
             st.write("**Sources:**")
             for src in sources:
                 st.write(f"- {src}")
-        st.info("**What this shows:** the sensor evidence explains what happened to the machine, and "
-                "the guidance answers each part of the question with matching sentences from the manuals "
-                "for that equipment type, each with its source page so it can be checked.")
         st.caption("Final maintenance decisions remain with qualified personnel.")
