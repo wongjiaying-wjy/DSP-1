@@ -1,6 +1,3 @@
-
-Petrosense Prototype
- · PY
 import io
 import json
 import math
