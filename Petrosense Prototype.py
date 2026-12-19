@@ -1,19 +1,22 @@
+
+Petrosense Prototype
+ · PY
 import io
 import json
 import math
 import re
 from collections import Counter
 from pathlib import Path
-
+ 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from PIL import Image
 import streamlit as st
 from sklearn.ensemble import IsolationForest
-
+ 
 DATASET = Path(__file__).parent / "dataset"
-
+ 
 SENSORS = ["vibration", "temperature", "pressure", "current"]
 UNITS = {"vibration": "mm/s", "temperature": "°C", "pressure": "bar", "current": "A"}
 ROOT = Path(__file__).parent
@@ -31,26 +34,26 @@ LIKELY_CAUSE = {
     ("current", "below"): "a loss of load, such as a leak or a worn impeller",
 }
 DAMAGE_WORDS = ["corro", "rust", "deform", "crack", "dent", "leak"]
-
+ 
 # -----------------------------
 # 1. Page Configuration
 # -----------------------------
 st.set_page_config(page_title="PetroSense-VRAG", layout="wide")
 st.title("PetroSense-VRAG")
 st.caption("Evidence-grounded maintenance assistant for pumps and compressors")
-
+ 
 # -----------------------------
 # 2. Load Data
 # -----------------------------
 FEATURES = SENSORS + [f"{s}_{k}" for s in SENSORS for k in ("rmean", "rstd", "roc")]
-
+ 
 missing = [f for f in ["sensor_features.csv", "fault_events.csv", "knowledge_chunks.csv"]
            if not (DATASET / f).exists()]
 if missing:
     st.error("Missing files in the dataset folder: " + ", ".join(missing))
     st.stop()
-
-
+ 
+ 
 def run_isolation_forest(df):
     df = df[df["monitored"] == 1]
     scored = []
@@ -66,8 +69,8 @@ def run_isolation_forest(df):
             test[f"z_{s}"] = (test[s] - mean[s]) / std[s]
         scored.append(test)
     return pd.concat(scored)
-
-
+ 
+ 
 @st.cache_data
 def load_data():
     saved = DATASET / "anomaly_results.csv"
@@ -79,17 +82,17 @@ def load_data():
     events = pd.read_csv(DATASET / "fault_events.csv", parse_dates=["start", "end"])
     chunks = pd.read_csv(DATASET / "knowledge_chunks.csv")
     return results, events, chunks
-
-
+ 
+ 
 results, events, chunks = load_data()
-
+ 
 # -----------------------------
 # 3. BM25 Keyword Search
 # -----------------------------
 def tokenize(text):
     return re.findall(r"[a-z0-9]+", str(text).lower())
-
-
+ 
+ 
 @st.cache_resource
 def build_bm25(texts):
     docs = [tokenize(t) for t in texts]
@@ -101,15 +104,15 @@ def build_bm25(texts):
     n = len(docs)
     idf = {w: math.log(1 + (n - f + 0.5) / (f + 0.5)) for w, f in doc_freq.items()}
     return counts, lengths, idf
-
-
+ 
+ 
 counts, lengths, idf = build_bm25(tuple(chunks["text"]))
-
-
+ 
+ 
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 RRF_K = 60
-
-
+ 
+ 
 @st.cache_resource(show_spinner="Loading the semantic search model (first run only)...")
 def load_embedder():
     try:
@@ -117,23 +120,23 @@ def load_embedder():
         return SentenceTransformer(EMBED_MODEL, device="cpu")
     except Exception:
         return None
-
-
+ 
+ 
 @st.cache_resource(show_spinner="Indexing the maintenance manuals (first run only)...")
 def embed_chunks(texts):
     model = load_embedder()
     if model is None:
         return None
     return model.encode(list(texts), batch_size=64, normalize_embeddings=True, show_progress_bar=False)
-
-
+ 
+ 
 def embed(texts):
     return load_embedder().encode(list(texts), normalize_embeddings=True, show_progress_bar=False)
-
-
+ 
+ 
 chunk_vectors = embed_chunks(tuple(chunks["text"]))
-
-
+ 
+ 
 @st.cache_resource(show_spinner="Building the FAISS vector index (first run only)...")
 def build_vector_index(vectors):
     try:
@@ -143,11 +146,11 @@ def build_vector_index(vectors):
         return index
     except Exception:
         return None
-
-
+ 
+ 
 vector_index = build_vector_index(chunk_vectors) if chunk_vectors is not None else None
-
-
+ 
+ 
 def dense_scores(query):
     q = np.ascontiguousarray(embed([query]), dtype="float32")
     if vector_index is not None:
@@ -156,8 +159,8 @@ def dense_scores(query):
         scores[ids[0]] = sims[0]
         return scores
     return chunk_vectors @ q[0]
-
-
+ 
+ 
 def bm25_scores(query, k1=1.5, b=0.75):
     scores = np.zeros(len(counts))
     for word in set(tokenize(query)):
@@ -168,8 +171,8 @@ def bm25_scores(query, k1=1.5, b=0.75):
             if tf:
                 scores[i] += idf[word] * tf * (k1 + 1) / (tf + k1 * (1 - b + b * lengths[i] / lengths.mean()))
     return scores
-
-
+ 
+ 
 def search(query, top_k=5, equipment_types=None):
     allowed = (chunks["equipment_type"].isin(equipment_types).to_numpy()
                if equipment_types else np.ones(len(chunks), dtype=bool))
@@ -177,7 +180,7 @@ def search(query, top_k=5, equipment_types=None):
     if chunk_vectors is None:
         top = np.argsort(-keyword)[:top_k]
         return chunks.iloc[top].assign(score=keyword[top], method="BM25")
-
+ 
     # Hybrid retrieval: rank by BM25 and by meaning (cosine similarity), then fuse with RRF
     semantic = np.where(allowed, dense_scores(query), -np.inf)
     fused = np.zeros(len(chunks))
@@ -188,7 +191,7 @@ def search(query, top_k=5, equipment_types=None):
     top = np.argsort(-fused)[:top_k]
     return chunks.iloc[top].assign(score=fused[top], similarity=semantic[top], method="Hybrid",
                                    index="FAISS" if vector_index is not None else "NumPy")
-
+ 
 # -----------------------------
 # 4. Sidebar Navigation
 # -----------------------------
@@ -202,7 +205,7 @@ page = st.sidebar.radio("Page", ["Overview", "Anomaly Monitoring", "Alert Explan
                                  "Image Evidence", "Document Search", "Maintenance Chatbot"])
 machine = results[results["equipment_id"] == equipment]
 alerts = machine[machine["predicted"] == 1]
-
+ 
 # -----------------------------
 # 4b. Image Evidence: YOLO Corrosion Segmentation
 # -----------------------------
@@ -210,19 +213,19 @@ alerts = machine[machine["predicted"] == 1]
 def load_yolo_file(path, size, modified):
     from ultralytics import YOLO
     return YOLO(path)
-
-
+ 
+ 
 def load_yolo():
     path = YOLO_MODEL if YOLO_MODEL.exists() else next(ROOT.glob("**/*.pt"), None)
     if path is None:
         return None
     info = path.stat()
     return load_yolo_file(str(path), info.st_size, info.st_mtime)
-
-
+ 
+ 
 def run_yolo(model, image, damage_conf, equipment_conf):
     result = model.predict(image, conf=min(damage_conf, equipment_conf), verbose=False)[0]
-
+ 
     # Keep each detection only if it passes the threshold for its type
     keep = []
     for i, (c, p) in enumerate(zip(result.boxes.cls, result.boxes.conf)):
@@ -234,7 +237,7 @@ def run_yolo(model, image, damage_conf, equipment_conf):
     if result is None:
         empty = pd.DataFrame(columns=["detected", "confidence", "type"])
         return image, empty, 0.0
-
+ 
     boxed = Image.fromarray(result.plot()[:, :, ::-1])
     classes = [result.names[int(c)] for c in result.boxes.cls]
     is_damage = [any(w in c.lower() for w in DAMAGE_WORDS) for c in classes]
@@ -243,7 +246,7 @@ def run_yolo(model, image, damage_conf, equipment_conf):
         "confidence": [round(float(p), 2) for p in result.boxes.conf],
         "type": ["damage" if d else "equipment" for d in is_damage],
     })
-
+ 
     # Share of the image covered by damage only (pipes and other equipment are not counted)
     h, w = result.orig_shape
     covered = np.zeros((h, w), dtype=bool)
@@ -257,8 +260,8 @@ def run_yolo(model, image, damage_conf, equipment_conf):
             if damage:
                 covered[y1:y2, x1:x2] = True
     return boxed, found, float(covered.mean()) * 100
-
-
+ 
+ 
 def describe_finding(found, coverage):
     damage = found[found["type"] == "damage"]
     if damage.empty:
@@ -276,8 +279,8 @@ def describe_finding(found, coverage):
             f"(highest confidence {damage['confidence'].max():.2f}). "
             f"The visible damage is classed as {severity}.")
     return severity, text
-
-
+ 
+ 
 STOPWORDS = set("""a an the and or of to in on for with is are was were be do does you your i it this that
 what how when why which who if at by from as during can should would could my our their its
 there then than so not no any all also into out up down about over""".split())
@@ -286,12 +289,12 @@ COMPRESSOR_WORDS = {"compressor", "compressors", "air", "compressed", "receiver"
 GENERIC_WORDS = {"pump", "pumps", "pumping", "flow", "system", "systems", "compressor", "compressors",
                  "air", "compressed", "energy", "equipment", "motor", "motors", "check", "does", "runs"}
 ALERT_WORDS = {"flagged", "alert", "alarm", "anomaly", "why"}
-
-
+ 
+ 
 def content_words(text):
     return {w for w in tokenize(text) if w not in STOPWORDS and len(w) > 2}
-
-
+ 
+ 
 def question_equipment(question, default_type):
     words = set(tokenize(question))
     pump, comp = len(words & PUMP_WORDS), len(words & COMPRESSOR_WORDS)
@@ -300,16 +303,16 @@ def question_equipment(question, default_type):
     if comp > pump:
         return "compressor"
     return default_type
-
-
+ 
+ 
 def split_question(question):
     parts = re.split(r"\?|;|\u2014|--| and what | and how | and why ", question)
     parts = [p.strip(" ,.-") for p in parts if len(content_words(p)) >= 3]
     return parts or [question]
-
-
+ 
+ 
 MIN_SIMILARITY = 0.35
-
+ 
 # Domain query expansion: symptom words -> maintenance terms the manuals use for their causes
 SYMPTOM_TERMS = {
     r"no flow|not (?:deliver|pump)|low flow|reduced flow|loss of flow|no discharge":
@@ -324,28 +327,28 @@ SYMPTOM_TERMS = {
     r"\bchecks?\b|inspect|walk-?down|before shutting|shut(?:ting)? (?:it )?down|operator|warning signs?|early signs?":
         "check leakage packing bearing noises temperature vibration lubrication inspect",
 }
-
+ 
 # Sentences from resource lists, adverts and contact details are not maintenance guidance
 NOT_GUIDANCE = re.compile(r"seminar|course|training|workshop|webinar|conference|www\.|http|e-?mail|phone|"
                           r"fax|contact|publication|sourcebook|copyright|isbn|offers|nationwide|"
                           r"\bfor more information|available from", re.I)
-
-
+ 
+ 
 def is_garbled(sentence):
     # PDF extraction can merge figure labels into text, e.g. "installPacking Gland Seal Housing Figure 6."
     words = sentence.split()
     capitals = sum(w[:1].isupper() for w in words[1:]) / max(len(words) - 1, 1)
     return bool(re.search(r"[a-z][A-Z][a-z]|\bFigure \d|\bTable \d", sentence)) or capitals > 0.4
-
-
+ 
+ 
 def expand_terms(text):
     extra = []
     for pattern, terms in SYMPTOM_TERMS.items():
         if re.search(pattern, text, flags=re.I):
             extra += terms.split()
     return extra
-
-
+ 
+ 
 def answer_part(part, etype, extra_terms, used, per_part=3):
     if not set(tokenize(part)) & ALERT_WORDS:
         extra_terms = []
@@ -358,12 +361,12 @@ def answer_part(part, etype, extra_terms, used, per_part=3):
             sentence = " ".join(sentence.split())
             if (sentence.endswith("?") or not 40 < len(sentence) < 350
                     or len(content_words(sentence)) < 5 or NOT_GUIDANCE.search(sentence)
-                    or is_garbled(sentence)):
-                continue
+                    or is_garbled(sentence) or not sentence[0].isupper()):
+                continue   # also skips fragments cut mid-sentence at a chunk boundary
             candidates.append((sentence, f"{r.title}, p.{r.page}"))
     if not candidates:
         return []
-
+ 
     if chunk_vectors is not None:
         # Rank sentences by meaning: cosine similarity between the question and each sentence
         sims = embed([s for s, _ in candidates]) @ embed([query])[0]
@@ -381,7 +384,7 @@ def answer_part(part, etype, extra_terms, used, per_part=3):
                 # The question's own words count double compared with expansion words
                 ranked.append((sum(idf.get(w, 0) * (2 if w in own else 1) for w in overlap), c))
         ranked.sort(key=lambda x: -x[0])
-
+ 
     chosen = []
     for _, (sentence, source) in ranked:
         key = sentence.lower()
@@ -391,8 +394,8 @@ def answer_part(part, etype, extra_terms, used, per_part=3):
         if len(chosen) == per_part:
             break
     return chosen
-
-
+ 
+ 
 # -----------------------------
 # 5. Overview Page
 # -----------------------------
@@ -425,7 +428,7 @@ if page == "Overview":
     st.info(f"**What this shows:** {worst['equipment_id']} ({worst['equipment_type']} at {worst['site']}) has the most flagged "
             f"readings ({int(worst['alerts']):,}, {worst['alert_rate_%']}% of its readings), so it should be "
             "checked first. A higher alert rate means the machine spent more time running abnormally.")
-
+ 
 # -----------------------------
 # 6. Anomaly Monitoring Page
 # -----------------------------
@@ -448,7 +451,7 @@ elif page == "Anomaly Monitoring":
                 "the more unusual the reading. Clusters of red dots that last for hours point to a developing "
                 f"fault. Alerts for this machine run from {alerts['timestamp'].min():%d %b %H:%M} "
                 f"to {alerts['timestamp'].max():%d %b %H:%M}.")
-
+ 
 # -----------------------------
 # 7. Alert Explanation Page
 # -----------------------------
@@ -478,7 +481,7 @@ elif page == "Alert Explanation":
         else:
             st.info("**What this shows:** no single sensor is beyond ±3 standard deviations, so the alert "
                     "comes from a combination of small changes or from the rolling trend features.")
-
+ 
 # -----------------------------
 # 8. Image Evidence Page
 # -----------------------------
@@ -489,9 +492,9 @@ elif page == "Image Evidence":
     c1, c2 = st.columns(2)
     damage_conf = c1.slider("Damage threshold (corrosion, deformation)", 0.05, 0.90, 0.20, 0.05)
     equipment_conf = c2.slider("Equipment threshold (pipes)", 0.05, 0.90, 0.40, 0.05)
-
+ 
     image_bytes = uploaded.getvalue() if uploaded is not None else None
-
+ 
     if image_bytes:
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         left, right = st.columns(2)
@@ -520,7 +523,7 @@ elif page == "Image Evidence":
                        "severe over 30%. "
                        "The damage threshold is set lower than the equipment threshold because missing damage "
                        "is more costly than a false alarm. Lower it to see weaker detections.")
-
+ 
         st.subheader(f"Latest sensor alert for {equipment} ({labels[equipment]})")
         if alerts.empty:
             st.info("No sensor alerts for this equipment.")
@@ -532,11 +535,11 @@ elif page == "Image Evidence":
                      f"largest deviation: **{top}** (z = {z[top]})")
         st.caption("Image findings are supporting evidence only. "
                    "A technician should confirm on site before any maintenance action.")
-
+ 
     if YOLO_METRICS.exists():
         with st.expander("YOLO model performance"):
             st.json(json.loads(YOLO_METRICS.read_text()))
-
+ 
 # -----------------------------
 # 9. Document Search Page
 # -----------------------------
@@ -560,7 +563,7 @@ elif page == "Document Search":
         else:
             st.info("**What this shows:** the five manual passages that best match your words (BM25 keyword "
                     "search). Semantic search is not available, so passages must share words with the question.")
-
+ 
 # -----------------------------
 # 10. Maintenance Chatbot Page
 # -----------------------------
@@ -583,14 +586,14 @@ elif page == "Maintenance Chatbot":
                 deviating = deviating + [w for w in content_words(cause) if w not in deviating]
             st.write(f"**Sensor evidence:** strongest alert at {a['timestamp']}, anomaly score "
                      f"{a['anomaly_score']:.3f}. Deviating sensors: {details}.")
-
+ 
         selected_type = machine["equipment_type"].iloc[0]
         etype = question_equipment(question, selected_type)
         if etype != selected_type:
             st.caption(f"Your question is about a {etype}, so the {etype} manuals were searched. "
                        f"The sensor evidence above is for the selected {selected_type}.")
             deviating = []
-
+ 
         used, sources = set(), []
         st.write("**Relevant guidance from the manuals:**")
         for part in split_question(question):
