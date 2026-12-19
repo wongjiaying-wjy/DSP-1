@@ -1,8 +1,5 @@
 # PetroSense-VRAG
  
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)
-![Streamlit](https://img.shields.io/badge/Streamlit-Web%20App-FF4B4B?logo=streamlit&logoColor=white)
- 
 A maintenance assistant for pumps and compressors in the Malaysian oil and gas industry. It detects abnormal sensor readings, finds visible damage in equipment photos, and searches maintenance manuals for guidance.
  
 🔗 **Live app:** `[Paste your Streamlit link here]`
