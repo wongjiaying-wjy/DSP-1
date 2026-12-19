@@ -1,0 +1,60 @@
+{
+  "model": "YOLOv8n-seg",
+  "task": "segment",
+  "dataset": "Gas pipelines deformation.v1i.yolov8.zip",
+  "classes": [
+    "Corrosion",
+    "deformation",
+    "gas-pipelines"
+  ],
+  "epochs": 30,
+  "image_size": 640,
+  "val": {
+    "box": {
+      "precision": 0.7,
+      "recall": 0.611,
+      "mAP50": 0.589,
+      "mAP50_95": 0.339,
+      "mAP50_per_class": {
+        "Corrosion": 0.139,
+        "deformation": 0.768,
+        "gas-pipelines": 0.861
+      }
+    },
+    "mask": {
+      "precision": 0.606,
+      "recall": 0.489,
+      "mAP50": 0.397,
+      "mAP50_95": 0.14,
+      "mAP50_per_class": {
+        "Corrosion": 0.124,
+        "deformation": 0.572,
+        "gas-pipelines": 0.495
+      }
+    }
+  },
+  "test": {
+    "box": {
+      "precision": 0.492,
+      "recall": 0.682,
+      "mAP50": 0.66,
+      "mAP50_95": 0.372,
+      "mAP50_per_class": {
+        "Corrosion": 0.355,
+        "deformation": 0.74,
+        "gas-pipelines": 0.885
+      }
+    },
+    "mask": {
+      "precision": 0.394,
+      "recall": 0.542,
+      "mAP50": 0.445,
+      "mAP50_95": 0.173,
+      "mAP50_per_class": {
+        "Corrosion": 0.359,
+        "deformation": 0.463,
+        "gas-pipelines": 0.512
+      }
+    }
+  }
+}
