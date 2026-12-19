@@ -1,4 +1,3 @@
-
 import io
 import json
 import math
@@ -24,13 +23,22 @@ YOLO_MODEL = next((p for p in [ROOT / "models" / "best.pt", ROOT / "best.pt"] if
 YOLO_METRICS = next((p for p in [ROOT / "results" / "yolo_metrics.json", ROOT / "yolo_metrics.json"]
                      if p.exists()), ROOT / "results" / "yolo_metrics.json")
 Z_LIMIT = 3
+LIKELY_CAUSE = {
+    ("vibration", "above"): "bearing wear, misalignment or a loose or damaged valve",
+    ("temperature", "above"): "overheating, poor lubrication or cooling problems",
+    ("pressure", "below"): "cavitation, a seal leak or a blocked suction line",
+    ("pressure", "above"): "a blocked discharge line or a faulty valve",
+    ("current", "above"): "an air leak, overload or a motor problem",
+    ("current", "below"): "a loss of load, such as a leak or a worn impeller",
+}
+DAMAGE_WORDS = ["corro", "rust", "deform", "crack", "dent", "leak"]
 
 # -----------------------------
 # 1. Page Configuration
 # -----------------------------
 st.set_page_config(page_title="PetroSense-VRAG", layout="wide")
 st.title("PetroSense-VRAG")
-st.caption("Evidence-grounded maintenance assistant for pumps and compressors (prototype)")
+st.caption("Evidence-grounded maintenance assistant for pumps and compressors")
 
 # -----------------------------
 # 2. Load Data
@@ -114,9 +122,14 @@ def search(query, top_k=5, k1=1.5, b=0.75):
 # -----------------------------
 # 4. Sidebar Navigation
 # -----------------------------
+labels = (results.drop_duplicates("equipment_id").set_index("equipment_id")
+          .apply(lambda r: f"{r['equipment_type'].title()}, {r['site']}", axis=1).to_dict())
+equipment = st.sidebar.selectbox("Equipment", sorted(labels),
+                                 format_func=lambda e: f"{e} ({labels[e]})")
+st.sidebar.caption("ID format: PMP = pump, CMP = compressor, then site code and unit number "
+                   "(e.g. PMP-KRT-101 = pump no. 101 at Kerteh).")
 page = st.sidebar.radio("Page", ["Overview", "Anomaly Monitoring", "Alert Explanation",
                                  "Image Evidence", "Document Search", "Maintenance Chatbot"])
-equipment = st.sidebar.selectbox("Equipment", sorted(results["equipment_id"].unique()))
 machine = results[results["equipment_id"] == equipment]
 alerts = machine[machine["predicted"] == 1]
 
@@ -135,35 +148,43 @@ def load_yolo():
 def run_yolo(model, image, conf):
     result = model.predict(image, conf=conf, verbose=False)[0]
     boxed = Image.fromarray(result.plot()[:, :, ::-1])
-    found = pd.DataFrame([
-        {"damage": result.names[int(c)], "confidence": round(float(p), 2)}
-        for c, p in zip(result.boxes.cls, result.boxes.conf)
-    ], columns=["damage", "confidence"])
+    classes = [result.names[int(c)] for c in result.boxes.cls]
+    is_damage = [any(w in c.lower() for w in DAMAGE_WORDS) for c in classes]
+    found = pd.DataFrame({
+        "detected": classes,
+        "confidence": [round(float(p), 2) for p in result.boxes.conf],
+        "type": ["damage" if d else "equipment" for d in is_damage],
+    })
 
-    # Share of the image covered by corrosion (from masks, or boxes if no masks)
+    # Share of the image covered by damage only (pipes and other equipment are not counted)
+    h, w = result.orig_shape
+    covered = np.zeros((h, w), dtype=bool)
     if result.masks is not None and len(result.masks):
-        covered = result.masks.data.cpu().numpy().max(axis=0).mean()
+        masks = result.masks.data.cpu().numpy()
+        for mask, damage in zip(masks, is_damage):
+            if damage:
+                covered |= np.array(Image.fromarray(mask.astype(np.uint8)).resize((w, h))) > 0
     else:
-        h, w = result.orig_shape
-        canvas = np.zeros((h, w), dtype=bool)
-        for x1, y1, x2, y2 in result.boxes.xyxy.cpu().numpy().astype(int):
-            canvas[y1:y2, x1:x2] = True
-        covered = canvas.mean()
-    return boxed, found, float(covered) * 100
+        for (x1, y1, x2, y2), damage in zip(result.boxes.xyxy.cpu().numpy().astype(int), is_damage):
+            if damage:
+                covered[y1:y2, x1:x2] = True
+    return boxed, found, float(covered.mean()) * 100
 
 
 def describe_finding(found, coverage):
-    if found.empty:
-        return "none", "No visible corrosion was detected above the confidence threshold."
+    damage = found[found["type"] == "damage"]
+    if damage.empty:
+        return "none", "No visible damage was detected above the confidence threshold."
     if coverage < 10:
         severity = "light"
     elif coverage < 30:
         severity = "moderate"
     else:
         severity = "severe"
-    text = (f"{len(found)} corrosion region(s) detected, covering about {coverage:.0f}% of the "
-            f"image (highest confidence {found['confidence'].max():.2f}). "
-            f"The visible corrosion is classed as {severity}.")
+    kinds = ", ".join(f"{n} {k}" for k, n in damage["detected"].value_counts().items())
+    text = (f"Detected {kinds}, covering about {coverage:.0f}% of the image "
+            f"(highest confidence {damage['confidence'].max():.2f}). "
+            f"The visible damage is classed as {severity}.")
     return severity, text
 
 
@@ -191,6 +212,19 @@ def summarise_passages(question, passages, extra_terms, max_sentences=4):
 # 5. Overview Page
 # -----------------------------
 if page == "Overview":
+    st.subheader("How it works")
+    st.markdown(
+        "- **Anomaly Monitoring:** Isolation Forest learns how each pump and compressor normally runs "
+        "and flags sensor readings that look unusual.\n"
+        "- **Alert Explanation:** compares each flagged reading with normal running (z-score) to show "
+        "which sensor caused the alert and what may be wrong.\n"
+        "- **Image Evidence:** YOLOv8 finds visible corrosion and deformation in equipment photos and "
+        "estimates how much of the surface is affected.\n"
+        "- **Document Search:** finds the most relevant passages in maintenance manuals for a question.\n"
+        "- **Maintenance Chatbot:** combines the sensor evidence with manual passages into an answer, "
+        "with the source of each statement.\n\n"
+        "Select a machine in the sidebar first. All pages then show results for that machine."
+    )
     summary = (results.groupby(["equipment_id", "equipment_type", "site"])
                .agg(readings=("predicted", "size"), alerts=("predicted", "sum"))
                .reset_index())
@@ -199,7 +233,13 @@ if page == "Overview":
     c2.metric("Readings analysed", f"{len(results):,}")
     c3.metric("Readings flagged", f"{int(results['predicted'].sum()):,}")
     st.subheader("Alerts by equipment")
-    st.dataframe(summary, use_container_width=True, hide_index=True)
+    summary["alert_rate_%"] = (summary["alerts"] / summary["readings"] * 100).round(1)
+    st.dataframe(summary.rename(columns={"equipment_id": "equipment ID", "equipment_type": "type"}),
+                 use_container_width=True, hide_index=True)
+    worst = summary.sort_values("alerts", ascending=False).iloc[0]
+    st.info(f"**What this shows:** {worst['equipment_id']} ({worst['equipment_type']} at {worst['site']}) has the most flagged "
+            f"readings ({int(worst['alerts']):,}, {worst['alert_rate_%']}% of its readings), so it should be "
+            "checked first. A higher alert rate means the machine spent more time running abnormally.")
 
 # -----------------------------
 # 6. Anomaly Monitoring Page
@@ -214,7 +254,15 @@ elif page == "Anomaly Monitoring":
     axes[1].plot(machine["timestamp"], machine["anomaly_score"], lw=0.6, color="purple")
     axes[1].set_ylabel("anomaly score")
     st.pyplot(fig)
-    st.write(f"{len(alerts):,} readings flagged for {equipment}.")
+    st.write(f"{len(alerts):,} readings flagged for {equipment} ({labels[equipment]}).")
+    if alerts.empty:
+        st.info("**What this shows:** no readings were flagged, so this machine ran within its normal range.")
+    else:
+        st.info(f"**What this shows:** the top chart is the {sensor} reading over time, and red dots are "
+                "readings flagged as abnormal. The bottom chart is the anomaly score: the higher it is, "
+                "the more unusual the reading. Clusters of red dots that last for hours point to a developing "
+                f"fault. Alerts for this machine run from {alerts['timestamp'].min():%d %b %H:%M} "
+                f"to {alerts['timestamp'].max():%d %b %H:%M}.")
 
 # -----------------------------
 # 7. Alert Explanation Page
@@ -234,13 +282,24 @@ elif page == "Alert Explanation":
                                np.where(z["z_score"] > 0, "above normal", "below normal"), "normal")
         st.dataframe(z.sort_values("z_score", key=abs, ascending=False), hide_index=True)
         st.bar_chart(z.set_index("sensor")["z_score"])
+        top = z.loc[z["z_score"].abs().idxmax()]
+        direction = "above" if top["z_score"] > 0 else "below"
+        if abs(top["z_score"]) > Z_LIMIT:
+            cause = LIKELY_CAUSE.get((top["sensor"], direction), "an abnormal operating condition")
+            st.info(f"**What this shows:** this alert is mainly caused by **{top['sensor']}**, which is "
+                    f"{abs(top['z_score']):.1f} standard deviations {direction} normal. This pattern is often "
+                    f"linked to {cause}. A z-score beyond ±3 is treated as abnormal. Use this as a starting "
+                    "point for inspection, not as a confirmed diagnosis.")
+        else:
+            st.info("**What this shows:** no single sensor is beyond ±3 standard deviations, so the alert "
+                    "comes from a combination of small changes or from the rolling trend features.")
 
 # -----------------------------
 # 8. Image Evidence Page
 # -----------------------------
 elif page == "Image Evidence":
     st.write("Upload a photo of the equipment, or pick a sample image. "
-             "YOLOv8 outlines visible corrosion and estimates how much of the surface is affected.")
+             "YOLOv8 detects visible corrosion and deformation and estimates how much of the surface is affected.")
     samples = (sorted(IMAGE_FOLDER.glob("*.jp*g")) + sorted(IMAGE_FOLDER.glob("*.png"))
                if IMAGE_FOLDER.exists() else [])
     uploaded = st.file_uploader("Equipment photo", type=["jpg", "jpeg", "png"])
@@ -265,17 +324,21 @@ elif page == "Image Evidence":
             with st.spinner("Detecting corrosion..."):
                 boxed, found, coverage = run_yolo(detector, image, conf)
             severity, text = describe_finding(found, coverage)
-            left.image(boxed, caption="YOLOv8 corrosion segmentation", use_container_width=True)
+            left.image(boxed, caption="YOLOv8 detection result", use_container_width=True)
             right.subheader("Detection result")
             c1, c2 = right.columns(2)
-            c1.metric("Corrosion regions", len(found))
+            c1.metric("Damage regions", int((found["type"] == "damage").sum()))
             c2.metric("Surface affected", f"{coverage:.0f}%")
             right.write(f"**Severity:** {severity}")
             right.write(f"**Description:** {text}")
             if not found.empty:
                 right.dataframe(found, hide_index=True)
+            right.info("**What this shows:** each box marks an area the model recognises, with its "
+                       "confidence (0–1). Only corrosion and deformation count as damage. Severity is based "
+                       "on the damaged share of the image: light under 10%, moderate 10–30%, severe over 30%. "
+                       "Lower the threshold to see weaker detections.")
 
-        st.subheader(f"Latest sensor alert for {equipment}")
+        st.subheader(f"Latest sensor alert for {equipment} ({labels[equipment]})")
         if alerts.empty:
             st.info("No sensor alerts for this equipment.")
         else:
@@ -296,6 +359,8 @@ elif page == "Image Evidence":
 # -----------------------------
 elif page == "Document Search":
     query = st.text_input("Search maintenance documents", "What causes pump cavitation?")
+    st.info("**What this shows:** the five manual passages that best match your words (BM25 keyword "
+            "search). A higher score means a closer match. Click a result to read the passage and its page.")
     if query:
         for _, row in search(query).iterrows():
             with st.expander(f"{row['title']}, p.{row['page']}  (score {row['score']:.2f})"):
@@ -308,7 +373,7 @@ elif page == "Maintenance Chatbot":
     st.write("Ask a maintenance question. The answer is built from the sensor evidence and "
              "the most relevant passages in the maintenance manuals, with sources.")
     question = st.text_input("Ask a maintenance question",
-                             f"Why was {equipment} flagged and what should I check?")
+                             f"Why was {equipment} ({labels[equipment]}) flagged and what should I check?")
     if st.button("Ask"):
         latest = alerts.sort_values("anomaly_score", ascending=False).head(1)
         deviating = []
@@ -335,4 +400,7 @@ elif page == "Maintenance Chatbot":
         st.write("**Sources:**")
         for r in passages.itertuples():
             st.write(f"- {r.title}, p.{r.page}")
+        st.info("**What this shows:** the sensor evidence explains what happened to the machine, and "
+                "the guidance lists manual sentences that match the question and the deviating sensors, "
+                "each with its source page so it can be checked.")
         st.caption("Final maintenance decisions remain with qualified personnel.")
