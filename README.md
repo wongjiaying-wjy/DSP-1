@@ -2,7 +2,7 @@
  
 A maintenance assistant for pumps and compressors in the Malaysian oil and gas industry. It detects abnormal sensor readings, finds visible damage in equipment photos, and searches maintenance manuals for guidance.
  
-🔗 **Live app:** `[Paste your Streamlit link here]`
+🔗 **Live app:** (https://mpquhc9ggfkxtqypwcjmd9.streamlit.app/)
  
 ## Features
  
