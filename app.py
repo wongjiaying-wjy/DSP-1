@@ -1,3 +1,5 @@
+import base64
+import json
 import math
 import re
 from collections import Counter
@@ -16,6 +18,8 @@ SENSORS = ["vibration", "temperature", "pressure", "current"]
 UNITS = {"vibration": "mm/s", "temperature": "°C", "pressure": "bar", "current": "A"}
 OLLAMA_URL = "http://localhost:11434"
 CHAT_MODEL = "llama3.2:3b"
+VISION_MODEL = "llava"
+IMAGE_FOLDER = DATASET / "images"
 Z_LIMIT = 3
 
 # -----------------------------
@@ -108,7 +112,7 @@ def search(query, top_k=5, k1=1.5, b=0.75):
 # 4. Sidebar Navigation
 # -----------------------------
 page = st.sidebar.radio("Page", ["Overview", "Anomaly Monitoring", "Alert Explanation",
-                                 "Document Search", "Maintenance Chatbot"])
+                                 "Image Evidence", "Document Search", "Maintenance Chatbot"])
 equipment = st.sidebar.selectbox("Equipment", sorted(results["equipment_id"].unique()))
 machine = results[results["equipment_id"] == equipment]
 alerts = machine[machine["predicted"] == 1]
@@ -164,6 +168,59 @@ elif page == "Alert Explanation":
 # -----------------------------
 # 8. Document Search Page
 # -----------------------------
+elif page == "Image Evidence":
+    st.write("Upload a photo of the equipment, or pick a sample image, to check for visible damage.")
+    samples = sorted(IMAGE_FOLDER.glob("*.jp*g")) + sorted(IMAGE_FOLDER.glob("*.png")) if IMAGE_FOLDER.exists() else []
+    uploaded = st.file_uploader("Equipment photo", type=["jpg", "jpeg", "png"])
+    choice = st.selectbox("Or pick a sample image", ["(none)"] + [p.name for p in samples])
+
+    image_bytes = None
+    if uploaded is not None:
+        image_bytes = uploaded.getvalue()
+    elif choice != "(none)":
+        image_bytes = (IMAGE_FOLDER / choice).read_bytes()
+
+    if image_bytes:
+        left, right = st.columns(2)
+        left.image(image_bytes, caption="Inspected image", use_container_width=True)
+
+        prompt = ("You are inspecting a photo of industrial equipment (pump, compressor, pipe or cast part). "
+                  "Reply only with JSON using these keys: "
+                  '"condition" (one of: normal, corrosion, crack_or_surface_defect, leak, other), '
+                  '"confidence" (low, medium or high), '
+                  '"description" (one or two sentences on what is visible). '
+                  "Describe only what you can see. If unsure, say so.")
+        try:
+            with st.spinner("Analysing image with the vision-language model..."):
+                r = requests.post(f"{OLLAMA_URL}/api/chat", json={
+                    "model": VISION_MODEL, "format": "json", "stream": False,
+                    "options": {"temperature": 0},
+                    "messages": [{"role": "user", "content": prompt,
+                                  "images": [base64.b64encode(image_bytes).decode()]}]}, timeout=300)
+                answer = r.json()["message"]["content"]
+            try:
+                finding = json.loads(answer)
+                right.metric("Visible condition", str(finding.get("condition", "unknown")).replace("_", " "))
+                right.write(f"**Confidence:** {finding.get('confidence', 'unknown')}")
+                right.write(f"**Description:** {finding.get('description', '')}")
+            except json.JSONDecodeError:
+                right.write(answer)
+        except requests.exceptions.ConnectionError:
+            right.warning("Ollama is not running, so the image cannot be analysed here. "
+                          f"Run it locally with: ollama pull {VISION_MODEL}")
+
+        st.subheader(f"Latest sensor alert for {equipment}")
+        if alerts.empty:
+            st.info("No sensor alerts for this equipment.")
+        else:
+            last = alerts.sort_values("timestamp").iloc[-1]
+            z = {s: round(last[f"z_{s}"], 1) for s in SENSORS}
+            top = max(z, key=lambda k: abs(z[k]))
+            st.write(f"{last['timestamp']} · anomaly score {last['anomaly_score']:.3f} · "
+                     f"largest deviation: **{top}** (z = {z[top]})")
+            st.caption("The image finding is supporting evidence only. "
+                       "A technician should confirm on site before any maintenance action.")
+
 elif page == "Document Search":
     query = st.text_input("Search maintenance documents", "What causes pump cavitation?")
     if query:
