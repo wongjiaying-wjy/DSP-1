@@ -33,9 +33,4 @@ streamlit run "Petrosense Prototype.py"
 - **Sensor data:** synthetic, based on SKAB, MetroPT-3 and MET Malaysia weather data.
 - **Images:** [Gas Pipelines Deformation dataset](https://universe.roboflow.com/qqq-lxsxh/gas-pipelines-deformation-kqehw) (Roboflow, CC0).
 - **Manuals:** US DOE Pumping and Compressed Air Sourcebooks, Suruhanjaya Tenaga guidelines.
- 
-## Project
- 
-Data Science Project I (DSP I) by Wong Jia Ying (SD24048), supervised by Dr. Ku, UMPSA.
- 
-> Outputs are for decision support only. Final maintenance decisions remain with qualified personnel.
+
