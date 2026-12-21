@@ -411,13 +411,14 @@ def answer_part(part, etype, extra_terms, used, per_part=3):
     if not candidates:
         return []
 
+    ranked = []
     if chunk_vectors is not None:
         sims = embed([s for s, _ in candidates]) @ embed([query])[0]
         key_terms = (content_words(part) | set(extra_terms)) - GENERIC_WORDS
         ranked = sorted(zip(sims, candidates), key=lambda x: -x[0])
         ranked = [(score, c) for score, c in ranked
                   if score >= MIN_SIMILARITY and content_words(c[0]) & key_terms]
-    else:
+    if not ranked:
         own = content_words(part) - GENERIC_WORDS
         terms = own | (set(extra_terms) - GENERIC_WORDS)
         ranked = []
@@ -682,12 +683,14 @@ elif page == "Maintenance Chatbot":
         ask = False
     if ask:
         latest = alerts.sort_values("anomaly_score", ascending=False).head(1)
-        deviating = []
+        deviating, dev_sensors, dev_z = [], [], {}
         if latest.empty:
             st.write("**Sensor evidence:** no alerts for this equipment.")
         else:
             a = latest.iloc[0]
             deviating = [s for s in SENSORS if abs(a[f"z_{s}"]) > Z_LIMIT]
+            dev_sensors = sorted(deviating, key=lambda s: -abs(a[f"z_{s}"]))
+            dev_z = {s: a[f"z_{s}"] for s in dev_sensors}
             details = ", ".join(f"{s} z = {a[f'z_{s}']:.1f}" for s in deviating) or "none above 3"
             for s in deviating:
                 cause = LIKELY_CAUSE.get((s, "above" if a[f"z_{s}"] > 0 else "below"), "")
@@ -699,8 +702,9 @@ elif page == "Maintenance Chatbot":
 
         used, sources = set(), []
         st.write("**Relevant guidance from the manuals:**")
+        machine_text = re.compile(rf"{re.escape(equipment)}|\(?{re.escape(labels[equipment])}\)?", re.I)
         parts = split_question(question)
-        topic = " ".join(sorted(content_words(parts[0]) - GENERIC_WORDS))
+        topic = " ".join(sorted(content_words(machine_text.sub(" ", parts[0])) - GENERIC_WORDS))
         for i, part in enumerate(parts):
             st.markdown(f"*{part}?*")
             if SAFETY_PATTERN.search(part):
@@ -709,7 +713,26 @@ elif page == "Maintenance Chatbot":
                            "site's approved PTW and isolation procedures, gas testing requirements and DOSH "
                            "regulations, and get authorisation from the area authority before any work starts.")
                 continue
-            search_text = part if i == 0 else f"{part} {topic}"
+            clean = " ".join(machine_text.sub(" ", part).split())
+            symptoms = [p for p in list(SYMPTOM_TERMS)[:-1] if re.search(p, clean, flags=re.I)]
+            if set(tokenize(clean)) & ALERT_WORDS and not symptoms and dev_sensors:
+                any_found = False
+                for s in dev_sensors[:2]:
+                    level = "high" if dev_z[s] > 0 else "low"
+                    cause = LIKELY_CAUSE.get((s, "above" if dev_z[s] > 0 else "below"), "")
+                    found = answer_part(f"{etype} {level} {s} {cause}", etype, [], used, per_part=2)
+                    if found:
+                        any_found = True
+                        st.markdown(f"**{level.capitalize()} {s}** (z = {dev_z[s]:.1f}), possible {cause}:")
+                        st.markdown("\n".join(f"- {sentence} [{source}]" for sentence, source in found))
+                        for _, src in found:
+                            if src not in sources:
+                                sources.append(src)
+                if not any_found:
+                    st.markdown(f"- The {etype} manuals do not cover these readings directly. Check the "
+                                "manufacturer's troubleshooting guide or ask a senior technician.")
+                continue
+            search_text = clean if i == 0 else f"{clean} {topic}"
             found = answer_part(search_text, etype, deviating, used)
             gaps = missing_terms(part, etype, found)
             if gaps:
